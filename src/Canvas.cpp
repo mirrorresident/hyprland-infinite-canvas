@@ -153,7 +153,12 @@ void CCanvasPlugin::followCursorTo(PHLWINDOW w) {
 
     const CBox box = w->layoutTarget()->position();
 
-    const auto cam = cameraFor(ws, false);
+    // FIX 2: always ensure the camera (and therefore the end-callback below) exists,
+    // even on workspaces that were never panned: applyCameraOffset() erases cameras
+    // whose offset returned to (0,0), so cameraFor(ws, false) returns nullptr on those
+    // and the cursor-finish callback would never be registered. The camera created
+    // here removes itself again when it returns to the origin.
+    const auto cam = cameraFor(ws, true);
     // Canvas coords: the window's position WITHOUT the current camera shift.
     // Using screen coords here would make the goal "run away" as the camera moves
     // (window rides along with the camera), causing a chase loop.
@@ -173,9 +178,9 @@ void CCanvasPlugin::followCursorTo(PHLWINDOW w) {
     LOG(Log::DEBUG, "[infinite-canvas] followCursorTo: camera -> {},{}", newOffset.x, newOffset.y);
 
     // Remember the window we are centering on: when the camera arrives, warp the cursor
-    // onto the window's center (by then the window is on-screen). Hyprland's own focus-warp
-    // happens immediately, while the window may still be off-screen — the cursor makes a
-    // brief jump towards the window's clamped position and lands properly on arrival.
+    // onto the window's exact center (fine-tune on top of the doLater warp below, which
+    // already put the cursor near the monitor center). If a drag is in progress on
+    // arrival, leave the cursor alone.
     const PHLWINDOWREF targetWindow = w;
     if (cam && cam->anim && cam->anim->ok()) {
         cam->anim->setCallbackOnEnd([this, targetWindow](Hyprutils::Memory::CWeakPointer<Hyprutils::Animation::CBaseAnimatedVariable>) {
@@ -192,9 +197,26 @@ void CCanvasPlugin::followCursorTo(PHLWINDOW w) {
     }
 
     // Hyprland's focus handler warps the cursor onto the window's CURRENT (off-screen)
-    // position right after this event; PointerManager clamps that onto the monitor edge,
-    // so the cursor makes a brief jump while the camera is traveling. The end-callback
-    // above then puts it onto the window's center once the camera has arrived.
+    // position right after this event, still inside the same synchronous call stack
+    // (Actions::switchToWindow emits window.active and only THEN calls warpCursor()).
+    // We cannot prevent that warp, but we can overwrite it before it is ever rendered:
+    // doLater runs when control returns to the event loop, BEFORE the next frame is
+    // drawn — so the off-screen jump never becomes visible.
+    //
+    // FIX 1: warp the cursor to where the window's center WILL be once the camera has
+    // arrived — which is exactly the monitor's center (that is how newOffset is chosen).
+    // The point is on-screen, so no monitor-edge clamping happens; the cursor teleports
+    // to the destination instantly while the camera animation catches up underneath it.
+    const Vector2D targetCursorPos{MON->m_position.x + MON->m_size.x / 2.0, MON->m_position.y + MON->m_size.y / 2.0};
+    g_pEventLoopManager->doLater([this, targetCursorPos, wsRef = PHLWORKSPACEREF{ws}]() {
+        if (!m_enabled)
+            return;
+        if (const auto ws2 = wsRef.lock(); !ws2 || !ws2->space())
+            return;
+        if (g_layoutManager->dragController()->target())
+            return; // a drag started in the meantime: don't fight it
+        Pointer::pointerController()->warpTo(targetCursorPos, true);
+    });
 
     animateCameraTo(ws, newOffset);
 }
