@@ -4,6 +4,11 @@
 
 namespace InfiniteCanvas {
 
+    // Self-liveness for escape-lambdas: lambdas that escape into Hyprland-owned
+    // structures (doLater queue, animation callbacks) capture a CWeakPointer to the
+    // plugin and check liveness before touching it. Without this, `plugin unload`
+    // destroys the plugin object while a queued/cached lambda still holds a raw
+    // `this` — use-after-free → compositor abort (verified by crash at plugin unload).
     class CCanvasPlugin {
       public:
         CCanvasPlugin(HANDLE handle);
@@ -26,6 +31,12 @@ namespace InfiniteCanvas {
         HANDLE      handle() const {
             return m_handle;
         }
+
+      public:
+        // self-liveness handle for escape-lambdas; set by main.cpp right after
+        // makeShared, cleared FIRST in PLUGIN_EXIT (see Canvas.cpp destructor).
+        SP<CCanvasPlugin>                    m_self;
+        std::atomic<bool>                    m_destroyed{false};
 
       private:
         // input handling
@@ -50,6 +61,7 @@ namespace InfiniteCanvas {
         void        registerFloatAllRule();
         void        unregisterFloatAllRule();
         void        setupNewWindowListener();
+        void        onNewWindow(PHLWINDOW window);
 
         void        notify(const std::string& text, eIcons icon);
 
@@ -70,9 +82,12 @@ namespace InfiniteCanvas {
         std::unordered_map<PHLWORKSPACEREF, UP<SCamera>> m_cameras;
 
         SCamera*   cameraFor(PHLWORKSPACE ws, bool createIfMissing = true);
+        Vector2D   camOffsetFor(PHLWORKSPACE ws) const;
         void       ensureAnimation(SCamera& cam);
         void       animateCameraTo(PHLWORKSPACE ws, const Vector2D& newOffset);
-        void       applyCameraOffset(PHLWORKSPACE ws, const Vector2D& newOffset);
+        // warpWindows: snap window position animations (camera-anim path) vs keep
+        // them springing (pan-drag path); see the .cpp for the full rationale.
+        void       applyCameraOffset(PHLWORKSPACE ws, const Vector2D& newOffset, bool warpWindows);
 
         // panning state
         bool                                 m_panning    = false;
@@ -88,6 +103,18 @@ namespace InfiniteCanvas {
         CHyprSignalListener                  m_moveListener;
         CHyprSignalListener                  m_focusListener;
         CHyprSignalListener                  m_reloadListener;
+        CHyprSignalListener                  m_reloadedListener;
         CHyprSignalListener                  m_newWindowListener;
+
+        // window dragging (SUPER+LMB): we swallow the button and move the window
+        // ourselves so it rides its own animated position (spring from the "windows"
+        // animation node) instead of Hyprland's instant drag.
+        bool                                 m_windowDragging      = false;
+        PHLWINDOWREF                         m_draggedWindow;
+        Vector2D                             m_dragHotspot         = {}; // mouse pos relative to window pos at drag start
+
+        void        beginWindowDrag(PHLWINDOW w, const Vector2D& pos);
+        void        endWindowDrag();
+        void        moveDraggedWindow(const Vector2D& pos);
     };
 }

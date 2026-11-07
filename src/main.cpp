@@ -16,7 +16,11 @@ void registerAnimationNode() {
     // the user's preferred spring style, and the config line is optional.
     if (!Config::animationTree()->nodeExists("infinitecanvas"))
         Config::animationTree()->m_animationTree.createNode("infinitecanvas", "global");
-    Config::animationTree()->setConfigForNode("infinitecanvas", true, 10.F, "workspaceSoft");
+    // Default curve: easeOutCubic bezier (matches the user's config line). For
+    // beziers, "speed" is a duration multiplier (higher = faster) — unlike springs,
+    // where speed is ignored by the animation manager. See the user's config for
+    // the curve definition (points 0.33,0 → 0.67,1).
+    Config::animationTree()->setConfigForNode("infinitecanvas", true, 10.F, "spring:softBounce");
 }
 
 // ----------------------------------------------------------------------------------------------- //
@@ -106,6 +110,9 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() {
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     LOG(Log::DEBUG, "[infinite-canvas] pluginInit begin, handle {:x}", rc<uintptr_t>(handle));
     g_plugin = makeShared<CCanvasPlugin>(handle);
+    // self-liveness handle for escape-lambdas (see Canvas.hpp): must be set right
+    // after creation, cleared first thing in PLUGIN_EXIT.
+    g_plugin->m_self = g_plugin;
 
     // register our node in Hyprland's animation tree so users can configure it with
     // hl.animation({ leaf = "infinitecanvas", ... }) just like any built-in animation.
@@ -154,6 +161,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
+    // FIRST: break the self-handle so any escaped lambda (doLater queue, animation
+    // callbacks still registered in Hyprland's managers) fails its liveness check
+    // instead of touching a dying object. Do this before any teardown.
+    if (g_plugin) {
+        g_plugin->m_self.reset();
+        g_plugin->m_destroyed = true;
+    }
+
     g_autoEnableOnce.reset();
     if (g_plugin) {
         g_plugin->teardownInputListeners();
