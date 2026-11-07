@@ -21,9 +21,6 @@ namespace InfiniteCanvas {
         void        resetCamera();
         void        followCursorTo(PHLWINDOW w);
 
-        void        setupWarpGate();
-        void        teardownWarpGate();
-
         bool        isPanning() const;
 
         HANDLE      handle() const {
@@ -85,9 +82,6 @@ namespace InfiniteCanvas {
 
         // window rule
         SP<Desktop::Rule::CWindowRule>       m_floatAllRule;
-
-        // warp gate (function hook on CPointerController::warpTo; passive unless armed)
-        CFunctionHook*                      m_warpHook = nullptr;
 
         // listeners (they unregister when the CHyprSignalListener is destroyed/reset)
         CHyprSignalListener                  m_buttonListener;

@@ -80,7 +80,6 @@
 #define protected public
 #include <src/includes.hpp>
 #include <src/plugins/PluginAPI.hpp>
-#include <src/plugins/HookSystem.hpp>
 #include <src/event/EventBus.hpp>
 #include <src/layout/LayoutManager.hpp>
 #include <src/layout/target/WindowTarget.hpp>

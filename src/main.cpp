@@ -118,7 +118,6 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     registerConfigValues(handle);
 
     g_plugin->setupInputListeners();
-    g_plugin->setupWarpGate();
 
     const auto CMD = IPC::Socket1::SCommand{
         .name    = "infinitecanvas",
@@ -157,7 +156,6 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 APICALL EXPORT void PLUGIN_EXIT() {
     g_autoEnableOnce.reset();
     if (g_plugin) {
-        g_plugin->teardownWarpGate();
         g_plugin->teardownInputListeners();
         g_plugin.reset();
     }

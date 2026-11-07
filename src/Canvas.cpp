@@ -9,20 +9,10 @@
 
 namespace InfiniteCanvas {
 
-// Warp gate: blocks foreign (non-forced) cursor warps while m_blockWarps is set.
-// Unlike the previous attempt, this hook does NOTHING else — no focus calls, no emits,
-// no re-entrancy — it simply returns without warping, and is only armed while a camera
-// animation is in flight. Hyprland's own init warps (before the plugin loads, or while
-// m_blockWarps is false) pass through untouched.
-using WarpToFn = void (*)(const Pointer::CPointerController*, const Vector2D&, bool);
-static WarpToFn g_origWarpTo = nullptr;
-static bool     g_blockWarps = false;
-
-static void hookedWarpTo(const Pointer::CPointerController* self, const Vector2D& pos, bool force) {
-    if (g_blockWarps && !force)
-        return; // swallow the warp: keep the cursor where it is
-    g_origWarpTo(self, pos, force);
-}
+// NOTE: no function hooks in this plugin, ever. Hooking warpTo deadlocked/crashed
+// Hyprland in three different attempts (during plugin load the hook fires before the
+// plugin is initialized). The focus-switch cursor jump is accepted as a cosmetic
+// trade-off; the end-callback warps the cursor to the window's center on arrival.
 
 CCanvasPlugin::CCanvasPlugin(HANDLE handle) : m_handle(handle) {
     ;
@@ -148,12 +138,6 @@ void CCanvasPlugin::resetCamera() {
     if (!cam || cam->offset == Vector2D{})
         return;
 
-    // block foreign cursor warps while the camera flies back to the origin
-    if (cam->anim && cam->anim->ok()) {
-        g_blockWarps = true;
-        cam->anim->setCallbackOnEnd([](Hyprutils::Memory::CWeakPointer<Hyprutils::Animation::CBaseAnimatedVariable>) { g_blockWarps = false; });
-    }
-
     animateCameraTo(ws, Vector2D{});
 }
 
@@ -190,18 +174,11 @@ void CCanvasPlugin::followCursorTo(PHLWINDOW w) {
 
     // Remember the window we are centering on: when the camera arrives, warp the cursor
     // onto the window's center (by then the window is on-screen). Hyprland's own focus-warp
-    // happens immediately, while the window may still be off-screen — that's why the
-    // cursor "flew away" before.
+    // happens immediately, while the window may still be off-screen — the cursor makes a
+    // brief jump towards the window's clamped position and lands properly on arrival.
     const PHLWINDOWREF targetWindow = w;
     if (cam && cam->anim && cam->anim->ok()) {
-        // Arm the warp gate for the whole flight: Hyprland's focus switch warps the
-        // cursor onto the window's current (off-screen) position right after this event,
-        // which gets clamped to the monitor edge — the "cursor flying away" effect.
-        // While armed, non-forced warps are swallowed; disarmed on arrival, where the
-        // end-callback warps the cursor to the window's center (forced, so it passes).
-        g_blockWarps = true;
-        cam->anim->setCallbackOnEnd([this, targetWindow, wsRef = cam->ws](Hyprutils::Memory::CWeakPointer<Hyprutils::Animation::CBaseAnimatedVariable>) {
-            g_blockWarps = false;
+        cam->anim->setCallbackOnEnd([this, targetWindow](Hyprutils::Memory::CWeakPointer<Hyprutils::Animation::CBaseAnimatedVariable>) {
             const auto W = targetWindow.lock();
             if (!W || !m_enabled)
                 return;
@@ -216,11 +193,8 @@ void CCanvasPlugin::followCursorTo(PHLWINDOW w) {
 
     // Hyprland's focus handler warps the cursor onto the window's CURRENT (off-screen)
     // position right after this event; PointerManager clamps that onto the monitor edge,
-    // which looks like the cursor "flying away" while the camera is still traveling.
-    // Instead of fighting the warp after the fact, we block non-forced warps while our
-    // camera animation is running (see the m_warpBlocker hook). The end-callback above
-    // puts the cursor onto the window's center once the camera has arrived.
-    // Nothing to do here — the hook handles it.
+    // so the cursor makes a brief jump while the camera is traveling. The end-callback
+    // above then puts it onto the window's center once the camera has arrived.
 
     animateCameraTo(ws, newOffset);
 }
@@ -678,37 +652,6 @@ void CCanvasPlugin::onMouseButton(const IPointer::SButtonEvent& e, Event::SCallb
             info.cancelled = true;
         }
     }
-}
-
-void CCanvasPlugin::setupWarpGate() {
-    if (m_warpHook)
-        return;
-
-    const auto MATCHES = HyprlandAPI::findFunctionsByName(m_handle, "_ZNK7Pointer18CPointerController6warpToERKN9Hyprutils4Math8Vector2DEb");
-    if (MATCHES.empty()) {
-        LOG(Log::ERR, "[infinite-canvas] warp gate: function not found");
-        return;
-    }
-
-    g_origWarpTo = rc<WarpToFn>(MATCHES[0].address);
-    m_warpHook   = HyprlandAPI::createFunctionHook(m_handle, MATCHES[0].address, rc<const void*>(hookedWarpTo));
-    if (!m_warpHook || !m_warpHook->hook()) {
-        LOG(Log::ERR, "[infinite-canvas] warp gate: hook failed");
-        m_warpHook = nullptr;
-        g_origWarpTo = nullptr;
-        return;
-    }
-    LOG(Log::INFO, "[infinite-canvas] warp gate installed (passive)");
-}
-
-void CCanvasPlugin::teardownWarpGate() {
-    if (!m_warpHook)
-        return;
-    g_blockWarps = false;
-    m_warpHook->unhook();
-    HyprlandAPI::removeFunctionHook(m_handle, m_warpHook);
-    m_warpHook = nullptr;
-    g_origWarpTo = nullptr;
 }
 
 void CCanvasPlugin::setupInputListeners() {
