@@ -1,109 +1,78 @@
-# hyprland-infinite-canvas
+# infinite-canvas (Zig)
 
-English | [Русский](README.ru.md)
+Бесконечный холст для Hyprland: зажал **Super+Alt** и двигаешь мышь, все floating-окна едут вместе.
+Плюс навигация по окнам с центрированием, переключение floating/tiled, перемещение и ресайз с клавиатуры.
 
-> **⚠️ This plugin is 100% vibe-coded.**
-> Not a single line of C++ here was written by a human: you describe what you want in
-> plain words — the AI writes the code — you never read it, you just run it and see.
-> If it crashes your compositor, you get to keep both pieces. Read
-> [Stability & honesty](#-stability--honesty) before installing.
+Переписано на Zig по мотивам `sarodscommits/hyprland-infinitie-desktop-v2` (Python + bash + jq).
 
-An infinite-canvas desktop for [Hyprland](https://hyprland.org): the whole workspace
-becomes one giant floating plane. Windows live wherever you drop them, and you pan the
-entire desktop around like a map — per monitor, per workspace.
+## Требования
 
-## What it does
+- **Hyprland 0.55+** с Lua-конфигом (`hyprland.lua`). В 0.56 строковые диспетчеры (`movewindowpixel` и т.п.) убраны, поэтому тулза говорит с Hyprland через Lua (`hl.dsp.*` / `eval`). Старый `hyprland.conf` не поддерживается.
+- **Zig 0.14 или новее** (только для сборки). Libc не нужен.
+- Пользователь в группе `input` (для чтения `/dev/input/event*`):
+  ```
+  sudo usermod -aG input $USER   # потом перелогиниться
+  ```
 
-- **Everything floats.** When enabled, the plugin floats every tiled window (a rule
-  catches new ones too). On disable, everything that was tiled before tiles back.
-- **Pan the canvas** — `SUPER + SHIFT + LMB`, animated. Each workspace has its own
-  camera.
-- **Drag windows** — `SUPER + LMB`: the window rides a spring animation instead of
-  Hyprland's instant 1:1 drag.
-- **Focus-follow camera.** Switching focus (`cyclenext`, `movefocus`...) centers the
-  target window on its monitor; the cursor goes to where the window *will* be — no
-  off-screen jumps.
-- **Clamped panning.** You can't scroll into fully empty space (configurable).
+## Сборка
 
-## Install
-
-```sh
-git clone <this repo> && cd hyprland-infinite-canvas
-make && make install   # → ~/.local/lib/hyprland/plugins/infinite-canvas.so
+```
+cp -r infinite-canvas ~/          # если папка лежит не в домашней
+cd ~/infinite-canvas
+zig build -Doptimize=ReleaseSafe
 ```
 
-In your `hyprland.lua`:
+Бинарник: `~/infinite-canvas/zig-out/bin/infinite-canvas`.
 
-```lua
-hl.plugin.load("/home/YOU/.local/lib/hyprland/plugins/infinite-canvas.so")
+Если `zig build` ругается на `build.zig` (у Zig часто меняется API сборки), собери напрямую:
 
--- binds: lazy, inside functions — the plugin's lua functions register asynchronously
-hl.bind(mainMod .. "+G", function() hl.plugin.infinitecanvas.toggle() end, { desc = "infinite canvas: toggle" })
-hl.bind(mainMod .. "+SHIFT+R", function() hl.plugin.infinitecanvas.reset_camera() end, { desc = "camera to origin" })
+```
+mkdir -p zig-out/bin
+zig build-exe src/main.zig -O ReleaseSafe -femit-bin=zig-out/bin/infinite-canvas
 ```
 
-Reload after a rebuild (full path required):
+Проверка разборщика JSON: `zig test src/main.zig`.
 
-```sh
-make -C ~/hyprland-infinite-canvas install
-hyprctl plugin unload $HOME/.local/lib/hyprland/plugins/infinite-canvas.so
-hyprctl plugin load   $HOME/.local/lib/hyprland/plugins/infinite-canvas.so
-```
+## Подключение
 
-## Usage
+Содержимое `hyprland-snippet.lua` вставь в `~/.config/hypr/hyprland.lua`. Если какие-то из этих сочетаний у тебя уже заняты, замени их.
 
-| Action | How |
+## Команды
+
+| Команда | Что делает |
 |---|---|
-| Pan the canvas | `SUPER + SHIFT + LMB` drag (built-in) |
-| Drag a window | `SUPER + LMB` drag (built-in) |
-| Toggle mode | your own bind, or `hyprctl infinitecanvas toggle` |
-| Reset camera | your own bind, `hl.plugin.infinitecanvas.reset_camera()` |
-| Query state | `hyprctl infinitecanvas state` |
+| `daemon [--speed=1.6] [--mods=super+alt] [--margin=50] [--no-cull] [--invert] [--fps=120]` | панорамирование мышью |
+| `nav left\|right\|up\|down` | центрирует холст на соседнем окне и фокусирует его |
+| `toggle-all` | все окна workspace: floating ⇄ tiled |
+| `move <dir> [px]` | floating — сдвиг на `px`, tiled — перенос по направлению |
+| `move-tiled <dir>` | перенос tiled-окна по направлению |
+| `resize <dir> [px]` | left/right меняют ширину, up/down — высоту |
 
-Lua API: `hl.plugin.infinitecanvas.{toggle, enable, disable, is_enabled, reset_camera}`.
-hyprctl: `hyprctl infinitecanvas on|off|toggle|state`.
+`daemon 1.6` (скорость позиционным аргументом, как в оригинале) тоже работает.
 
-## Configuration
+## Почему не лагает на множестве окон
 
-| Value | Default | Meaning |
-|---|---|---|
-| `plugin:infinitecanvas:auto_enable` | `false` | enable canvas mode when the plugin loads |
-| `plugin:infinitecanvas:clamp_panning` | `true` | don't let you scroll into empty space |
-| `plugin:infinitecanvas:edge_margin` | `0.5` | scroll room past outermost windows (fraction of monitor) |
+1. **Один процесс вместо цепочки скриптов.** Демон запускается один раз; одноразовые команды стартуют за ~1 мс.
+2. **Склейка событий.** Движения мыши накапливаются и уходят не чаще ~120 раз/с (`--fps`).
+3. **Одна пачка на кадр.** Все перемещения кадра отправляются одним запросом (`eval` с Lua-циклом), а не отдельным вызовом на каждое окно.
+4. **Отсечение невидимых окон.** Окна далеко за пределами экрана (больше `--margin`% размера экрана) не двигаются во время панорамирования, их позиции досчитываются и применяются, когда они приближаются или когда панорама закончена. `--no-cull` отключает это.
+5. **Без polling'а и без лишних запросов.** Список окон запрашивается один раз в начале панорамирования. Демон слушает `.socket2.sock` только чтобы завершиться вместе с Hyprland.
+6. **Абсолютные координаты.** Окна ставятся в точную позицию, поэтому пропущенный кадр не накапливает дрейф.
+7. **Соединения с `.socket.sock` короткие.** По документации Hyprland обрабатывает их синхронно, а незакрытое соединение вешает его до 5 секунд. Здесь каждое соединение закрывается сразу после ответа.
 
-```lua
-hl.config({
-    ["plugin.infinitecanvas.auto_enable"]   = true,
-    ["plugin.infinitecanvas.clamp_panning"] = false,
-    ["plugin.infinitecanvas.edge_margin"]   = 0.3,
-})
-```
+### ВАЖНО: отключи анимацию перемещения окон
 
-## Animations
+Если у окон включена анимация `windowsMove`, каждое перемещение запускает анимацию, и окна отстают от курсора и «доезжают» с задержкой. При отсечении невидимых окон это ещё и даёт эффект «влетающего» окна. Отключи `windowsMove` в блоке анимаций своего `hyprland.lua` (в hyprlang это было `animation = windowsMove, 0`; Lua-вариант смотри на wiki.hypr.land, раздел Animations).
 
-Configured through Hyprland's animation tree, like built-ins:
+## Ограничения
 
-| Node | Controls |
-|---|---|
-| `infinitecanvas` | camera (focus switch, reset) |
-| `windowsMove` | window drag and window tow during pan |
-| `windows` | base for `windowsMove`, plain window movement |
+- Панорамируется только мышью (события `REL_X/REL_Y`). Тачпад отдаёт абсолютные координаты, он не поддержан.
+- Двигаются только floating-окна текущего workspace фокусного монитора. Pinned и fullscreen-окна пропускаются.
+- Если после перезагрузки не работает панорама, смотри `/tmp/infinite-canvas.log`.
 
-```lua
-hl.curve("softBounce", { type = "spring", mass = 1, stiffness = 500, dampening = 32 })
-hl.animation({ leaf = "infinitecanvas", enabled = true, speed = 10.0, spring = "softBounce" })
-hl.animation({ leaf = "windowsMove",   enabled = true, speed = 12.0, spring = "softBounce" })
-```
+## Безопасность
 
-For springs, `speed` is ignored — tune `stiffness` and `dampening` in `hl.curve`.
-
-## ⚠️ Stability & honesty
-
-- **Vibe-coded**: all code generated by an AI; the author only tested by hand and never
-  read the source.
-- Compiles Hyprland's private headers with `#define private public`. Expect fixes on
-  every Hyprland release. **Written and tested against v0.57.1.**
-
-## License
-
-MIT — see [LICENSE](LICENSE). Do whatever you want, just keep the attribution.
+- Демон читает `/dev/input/event*` и смотрит только на клавиши-модификаторы и относительное движение мыши. Остальные нажатия игнорируются и нигде не сохраняются; сеть не используется.
+- Членство в группе `input` вообще даёт любому вашему процессу доступ к вводу. Это неизбежная цена evdev, так же было и в оригинале.
+- Все буферы статические и фиксированного размера (до 4096 окон на workspace), переполнений нет: слишком длинные данные отбрасываются.
+- Одновременно работает только один демон (flock на `$XDG_RUNTIME_DIR/infinite-canvas.lock`).
