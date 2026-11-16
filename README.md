@@ -1,78 +1,64 @@
-# infinite-canvas (Zig)
+# hyprland-infinite-canvas
 
-Бесконечный холст для Hyprland: зажал **Super+Alt** и двигаешь мышь, все floating-окна едут вместе.
-Плюс навигация по окнам с центрированием, переключение floating/tiled, перемещение и ресайз с клавиатуры.
+> **This project is 100% vibe-coded. Use it at your own risk.**
+> It works perfectly on **Hyprland 0.57.1**; other versions are untested.
 
-Переписано на Zig по мотивам `sarodscommits/hyprland-infinitie-desktop-v2` (Python + bash + jq).
+An infinite desktop for Hyprland, written in Zig. Floating windows live on a canvas you can drag around with the mouse, jump between with the keyboard, and switch to tiling and back.
 
-## Требования
+## Features
 
-- **Hyprland 0.55+** с Lua-конфигом (`hyprland.lua`). В 0.56 строковые диспетчеры (`movewindowpixel` и т.п.) убраны, поэтому тулза говорит с Hyprland через Lua (`hl.dsp.*` / `eval`). Старый `hyprland.conf` не поддерживается.
-- **Zig 0.14 или новее** (только для сборки). Libc не нужен.
-- Пользователь в группе `input` (для чтения `/dev/input/event*`):
-  ```
-  sudo usermod -aG input $USER   # потом перелогиниться
-  ```
+- **Pan the canvas:** hold `Super+Shift` + left mouse button and move the mouse. All floating windows on the workspace move together.
+- **Window navigation:** `nav <dir>` focuses the nearest window in a direction, `cycle next|prev` walks windows left to right. Both center the canvas on the target and raise it to the top.
+- **Canvas mode:** `toggle-all` makes every window on the workspace floating, and new windows open floating too, until you toggle it off (all windows go back to tiles).
+- **Keyboard move/resize** for the active window, with key repeat.
 
-## Сборка
+## Requirements
+
+- Hyprland with the Lua config (0.55+). Legacy `hyprland.conf` is not supported.
+- Zig 0.14+ (build only; no libc needed).
+- Your user in the `input` group (the daemon reads `/dev/input/event*`):
+  `sudo usermod -aG input $USER`, then log out and back in.
+
+## Build
 
 ```
-cp -r infinite-canvas ~/          # если папка лежит не в домашней
-cd ~/infinite-canvas
+cd ~/hyprland-infinite-canvas
 zig build -Doptimize=ReleaseSafe
 ```
 
-Бинарник: `~/infinite-canvas/zig-out/bin/infinite-canvas`.
+The binary is `zig-out/bin/infinite-canvas`. Fallback if `zig build` breaks on your Zig version:
+`zig build-exe src/main.zig -O ReleaseSafe -femit-bin=zig-out/bin/infinite-canvas`.
 
-Если `zig build` ругается на `build.zig` (у Zig часто меняется API сборки), собери напрямую:
+## Setup
 
-```
-mkdir -p zig-out/bin
-zig build-exe src/main.zig -O ReleaseSafe -femit-bin=zig-out/bin/infinite-canvas
-```
+Copy `hyprland-snippet.lua` into `~/.config/hypr/hyprland.lua`. Keep the `local ic = ...` line above every bind that uses it, and fix the path if your folder is elsewhere.
 
-Проверка разборщика JSON: `zig test src/main.zig`.
+## Commands
 
-## Подключение
-
-Содержимое `hyprland-snippet.lua` вставь в `~/.config/hypr/hyprland.lua`. Если какие-то из этих сочетаний у тебя уже заняты, замени их.
-
-## Команды
-
-| Команда | Что делает |
+| Command | Description |
 |---|---|
-| `daemon [--speed=1.6] [--mods=super+alt] [--margin=50] [--no-cull] [--invert] [--fps=120]` | панорамирование мышью |
-| `nav left\|right\|up\|down` | центрирует холст на соседнем окне и фокусирует его |
-| `toggle-all` | все окна workspace: floating ⇄ tiled |
-| `move <dir> [px]` | floating — сдвиг на `px`, tiled — перенос по направлению |
-| `move-tiled <dir>` | перенос tiled-окна по направлению |
-| `resize <dir> [px]` | left/right меняют ширину, up/down — высоту |
+| `daemon [options]` | Background daemon: canvas panning and canvas mode for new windows |
+| `nav left\|right\|up\|down` | Focus the nearest window in that direction, centered |
+| `cycle next\|prev` | Focus the next/previous window, left to right then top to bottom |
+| `toggle-all` | Toggle canvas mode for the current workspace |
+| `move <dir> [px]` | Floating: move by `px` (default 100). Tiled: move in direction |
+| `move-tiled <dir>` | Move a tiled window in direction |
+| `resize <dir> [px]` | left/right change width, up/down change height |
 
-`daemon 1.6` (скорость позиционным аргументом, как в оригинале) тоже работает.
+Daemon options: `--speed=1.6`, `--mods=super+shift`, `--no-lmb` (pan without holding the left button), `--invert`, `--margin=50`, `--no-cull`, `--fps=120`.
 
-## Почему не лагает на множестве окон
+## How it works
 
-1. **Один процесс вместо цепочки скриптов.** Демон запускается один раз; одноразовые команды стартуют за ~1 мс.
-2. **Склейка событий.** Движения мыши накапливаются и уходят не чаще ~120 раз/с (`--fps`).
-3. **Одна пачка на кадр.** Все перемещения кадра отправляются одним запросом (`eval` с Lua-циклом), а не отдельным вызовом на каждое окно.
-4. **Отсечение невидимых окон.** Окна далеко за пределами экрана (больше `--margin`% размера экрана) не двигаются во время панорамирования, их позиции досчитываются и применяются, когда они приближаются или когда панорама закончена. `--no-cull` отключает это.
-5. **Без polling'а и без лишних запросов.** Список окон запрашивается один раз в начале панорамирования. Демон слушает `.socket2.sock` только чтобы завершиться вместе с Hyprland.
-6. **Абсолютные координаты.** Окна ставятся в точную позицию, поэтому пропущенный кадр не накапливает дрейф.
-7. **Соединения с `.socket.sock` короткие.** По документации Hyprland обрабатывает их синхронно, а незакрытое соединение вешает его до 5 секунд. Здесь каждое соединение закрывается сразу после ответа.
+- One daemon process reads mouse and modifier events from evdev; nothing else from the keyboard is looked at or stored.
+- Mouse motion is coalesced and applied at ~120 Hz. All window moves of a frame go to Hyprland in a single request.
+- Windows far outside the screen are not moved while panning and catch up afterwards (`--margin`, `--no-cull`).
+- The daemon listens to Hyprland events to open new windows floating in canvas mode. Canvas mode state is stored in `$XDG_RUNTIME_DIR/infinite-canvas.mode`.
+- Single-shot commands (`nav`, `cycle`, ...) are separate short-lived runs of the same binary.
 
-### ВАЖНО: отключи анимацию перемещения окон
+## Tips and limitations
 
-Если у окон включена анимация `windowsMove`, каждое перемещение запускает анимацию, и окна отстают от курсора и «доезжают» с задержкой. При отсечении невидимых окон это ещё и даёт эффект «влетающего» окна. Отключи `windowsMove` в блоке анимаций своего `hyprland.lua` (в hyprlang это было `animation = windowsMove, 0`; Lua-вариант смотри на wiki.hypr.land, раздел Animations).
-
-## Ограничения
-
-- Панорамируется только мышью (события `REL_X/REL_Y`). Тачпад отдаёт абсолютные координаты, он не поддержан.
-- Двигаются только floating-окна текущего workspace фокусного монитора. Pinned и fullscreen-окна пропускаются.
-- Если после перезагрузки не работает панорама, смотри `/tmp/infinite-canvas.log`.
-
-## Безопасность
-
-- Демон читает `/dev/input/event*` и смотрит только на клавиши-модификаторы и относительное движение мыши. Остальные нажатия игнорируются и нигде не сохраняются; сеть не используется.
-- Членство в группе `input` вообще даёт любому вашему процессу доступ к вводу. Это неизбежная цена evdev, так же было и в оригинале.
-- Все буферы статические и фиксированного размера (до 4096 окон на workspace), переполнений нет: слишком длинные данные отбрасываются.
-- Одновременно работает только один демон (flock на `$XDG_RUNTIME_DIR/infinite-canvas.lock`).
+- Disable the `windowsMove` animation, otherwise windows lag behind the cursor while panning.
+- Only mouse panning is supported (no touchpad). Pinned and fullscreen windows are not moved.
+- The left-click is not swallowed by the daemon; the snippet binds `SUPER+SHIFT+mouse:272` to a no-op so the click doesn't reach the window below.
+- A new window briefly appears tiled before turning floating in canvas mode.
+- Problems? Check `/tmp/infinite-canvas.log`.
