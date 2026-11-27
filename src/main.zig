@@ -4,6 +4,8 @@
 //!   infinite-canvas daemon [опции]      — фоновый демон: Super+Alt + движение мыши двигает все floating-окна
 //!   infinite-canvas nav <dir>           — центрировать и сфокусировать соседнее окно
 //!   infinite-canvas toggle-all          — все окна workspace: floating <-> tiled
+//!   daemon --all-workspaces             — Canvas по умолчанию на всех workspace
+//!   daemon --size=800x600                — размер новых окон в Canvas mode
 //!   infinite-canvas move <dir> [px]     — двигать активное окно (floating — пикселями, tiled — по направлению)
 //!   infinite-canvas move-tiled <dir>    — двинуть tiled-окно по направлению
 //!   infinite-canvas resize <dir> [px]   — менять размер активного окна
@@ -736,35 +738,67 @@ fn readDevice(i: usize) void {
     }
 }
 
-// ── режим холста: набор workspace, в которых новые окна сразу делаются floating ──
-// Хранится в $XDG_RUNTIME_DIR/infinite-canvas.mode (id через пробел); пишет toggle-all, читает демон.
+// ── режим холста ────────────────────────────────────────────────────────────
+// Legacy format: "3 4" — Canvas включён только на workspace 3 и 4.
+// Global format: "* !3 !4" — включён везде, кроме workspace 3 и 4.
+// Это позволяет toggle-all выключать только текущий workspace, не сбрасывая глобальный режим.
+// Файл: $XDG_RUNTIME_DIR/infinite-canvas.mode.
+
+const CanvasState = struct {
+    all: bool = false,
+    // В обычном режиме: список включённых workspace. В глобальном: список исключений.
+    ids: [64]i64 = undefined,
+    len: usize = 0,
+};
+
+var g_all_workspaces = false;
+var g_size_enabled = false;
+var g_size_w: i64 = 0;
+var g_size_h: i64 = 0;
 
 fn modePath(buf: []u8) ?[*:0]const u8 {
     const rt = getEnv("XDG_RUNTIME_DIR") orelse "/tmp";
     return pathZ(buf, "{s}/infinite-canvas.mode", .{rt});
 }
 
-fn loadCanvasSet(out: *[64]i64) usize {
+fn loadCanvasState() CanvasState {
+    var state = CanvasState{};
     var pbuf: [220]u8 = undefined;
-    const p = modePath(&pbuf) orelse return 0;
+    const p = modePath(&pbuf) orelse return state;
     var data: [1024]u8 = undefined;
     const n = readWholeFile(p, &data);
-    var it = std.mem.tokenizeAny(u8, data[0..n], " \n");
-    var k: usize = 0;
+    var it = std.mem.tokenizeAny(u8, data[0..n], " \n\r\t");
     while (it.next()) |tok| {
-        if (k >= out.len) break;
-        out[k] = std.fmt.parseInt(i64, tok, 10) catch continue;
-        k += 1;
+        if (std.mem.eql(u8, tok, "*")) {
+            state.all = true;
+            continue;
+        }
+        if (state.len >= state.ids.len) break;
+        const excluded = tok.len > 1 and tok[0] == '!';
+        const number = if (excluded) tok[1..] else tok;
+        // В legacy формате числа задают включённые workspace. В global формате
+        // сохраняем только записи с !, чтобы старый мусорный токен не стал исключением.
+        if (state.all and !excluded) continue;
+        if (!state.all and excluded) continue;
+        state.ids[state.len] = std.fmt.parseInt(i64, number, 10) catch continue;
+        state.len += 1;
     }
-    return k;
+    return state;
 }
 
-fn saveCanvasSet(set: []const i64) void {
+fn saveCanvasState(state: *const CanvasState) void {
     var pbuf: [220]u8 = undefined;
     const p = modePath(&pbuf) orelse return;
     var tb: [1024]u8 = undefined;
     var b = Buf{ .data = &tb };
-    for (set) |v| b.put("{d} ", .{v});
+    if (state.all) b.raw("* ");
+    for (state.ids[0..state.len]) |v| {
+        if (state.all) {
+            b.put("!{d} ", .{v});
+        } else {
+            b.put("{d} ", .{v});
+        }
+    }
     if (b.bad) return;
     const fd = openPath(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC);
     if (fd < 0) return;
@@ -772,37 +806,96 @@ fn saveCanvasSet(set: []const i64) void {
     closeFd(fd);
 }
 
-/// Новое окно: если его workspace в режиме холста и оно не floating — делаем floating.
-/// Не трогает g_wins (демон может в этот момент панорамировать).
-fn handleOpenWindow(addr: []const u8) void {
-    var set: [64]i64 = undefined;
-    const ns = loadCanvasSet(&set);
-    if (ns == 0) return; // режим нигде не включён — даже не обращаемся к Hyprland
+fn canvasContains(state: *const CanvasState, ws: i64) bool {
+    for (state.ids[0..state.len]) |v| {
+        if (v == ws) return true;
+    }
+    return false;
+}
+
+fn canvasEnabled(state: *const CanvasState, ws: i64) bool {
+    const listed = canvasContains(state, ws);
+    return if (state.all) !listed else listed;
+}
+
+fn canvasAdd(state: *CanvasState, ws: i64) void {
+    if (canvasContains(state, ws) or state.len >= state.ids.len) return;
+    state.ids[state.len] = ws;
+    state.len += 1;
+}
+
+fn canvasRemove(state: *CanvasState, ws: i64) void {
+    for (state.ids[0..state.len], 0..) |v, i| {
+        if (v == ws) {
+            state.ids[i] = state.ids[state.len - 1];
+            state.len -= 1;
+            return;
+        }
+    }
+}
+
+/// Включает Canvas на уже открытых окнах всех workspace при старте с --all-workspaces.
+/// Новые окна обрабатываются отдельно событием openwindow. Размер существующих окон не меняется.
+fn enableAllExistingWindows() void {
+    const r = request("j/clients") orelse return;
+    var b = Buf{ .data = &g_cmd };
+    b.raw("/eval local t={");
+    var count: usize = 0;
+    var it = ArrIter.init(r);
+    while (it.next()) |o| {
+        if (count >= MAX_WIN) break;
+        if (!(asBool(getKey(o, "mapped")) orelse true)) continue;
+        if (asBool(getKey(o, "hidden")) orelse false) continue;
+        if ((asInt(getKey(o, "fullscreen")) orelse 0) != 0) continue;
+        if (asBool(getKey(o, "floating")) orelse false) continue;
+        const a = asStr(getKey(o, "address")) orelse continue;
+        if (a.len == 0 or a.len > 24) continue;
+        b.put("'{s}',", .{a});
+        count += 1;
+    }
+    if (count == 0) return;
+    b.raw("} for _,a in ipairs(t) do hl.dispatch(hl.dsp.window.float({{ action='enable', window='address:'..a }})) end");
+    sendBuf(&b);
+}
+
+/// Обрабатывает появившееся или перемещённое в workspace окно.
+/// Размер выставляется только для openwindow, но не для уже существовавших окон, перемещённых между workspace.
+fn handleCanvasWindow(addr: []const u8, apply_size: bool) void {
+    const state = loadCanvasState();
+    if (!state.all and state.len == 0) return;
     const r = request("j/clients") orelse return;
     var it = ArrIter.init(r);
     while (it.next()) |o| {
         const a = asStr(getKey(o, "address")) orelse continue;
         if (!std.mem.eql(u8, a, addr)) continue;
-        if (asBool(getKey(o, "floating")) orelse false) return;
         const wso = getKey(o, "workspace") orelse return;
         const wid = asInt(getKey(wso, "id")) orelse return;
-        var on = false;
-        for (set[0..ns]) |v| {
-            if (v == wid) on = true;
-        }
-        if (!on) return;
+        if (!canvasEnabled(&state, wid)) return;
+        if ((asInt(getKey(o, "fullscreen")) orelse 0) != 0) return;
+        const needs_float = !(asBool(getKey(o, "floating")) orelse false);
+        const needs_size = apply_size and g_size_enabled;
+        if (!needs_float and !needs_size) return;
+
         var b = Buf{ .data = &g_cmd };
-        b.put("/dispatch hl.dsp.window.float({{ action = 'enable', window = 'address:{s}' }})", .{a});
+        b.raw("/eval ");
+        if (needs_float) {
+            b.put("hl.dispatch(hl.dsp.window.float({{ action='enable', window='address:{s}' }})) ", .{a});
+        }
+        if (needs_size) {
+            b.put("hl.dispatch(hl.dsp.window.resize({{ window='address:{s}', x={d}, y={d}, relative=false }}))", .{ a, g_size_w, g_size_h });
+        }
         sendBuf(&b);
         return;
     }
 }
 
 const OPEN_PREFIX = "openwindow>>";
+const MOVE_PREFIX = "movewindow>>";
 
 fn handleEventLine(line: []const u8) void {
-    if (!std.mem.startsWith(u8, line, OPEN_PREFIX)) return;
-    const rest = line[OPEN_PREFIX.len..];
+    const is_open = std.mem.startsWith(u8, line, OPEN_PREFIX);
+    const prefix = if (is_open) OPEN_PREFIX else if (std.mem.startsWith(u8, line, MOVE_PREFIX)) MOVE_PREFIX else return;
+    const rest = line[prefix.len..];
     const comma = std.mem.indexOfScalar(u8, rest, ',') orelse return;
     const hex = rest[0..comma];
     if (hex.len == 0 or hex.len > 20) return;
@@ -811,7 +904,7 @@ fn handleEventLine(line: []const u8) void {
         hex
     else
         (std.fmt.bufPrint(&ab, "0x{s}", .{hex}) catch return);
-    handleOpenWindow(addr);
+    handleCanvasWindow(addr, is_open);
 }
 
 var g_ev_buf: [8192]u8 = undefined;
@@ -881,11 +974,38 @@ fn parseMods(s: []const u8) bool {
     return any;
 }
 
+fn parseWindowSize(s: []const u8) bool {
+    const sep = std.mem.indexOfScalar(u8, s, 'x') orelse std.mem.indexOfScalar(u8, s, 'X') orelse {
+        log("неверный формат --size: используй WIDTHxHEIGHT, например 800x600", .{});
+        return false;
+    };
+    const w = std.fmt.parseInt(i64, s[0..sep], 10) catch {
+        log("неверная ширина в --size", .{});
+        return false;
+    };
+    const h = std.fmt.parseInt(i64, s[sep + 1 ..], 10) catch {
+        log("неверная высота в --size", .{});
+        return false;
+    };
+    if (w < 1 or h < 1 or w > 32768 or h > 32768) {
+        log("--size: ширина и высота должны быть от 1 до 32768", .{});
+        return false;
+    }
+    g_size_w = w;
+    g_size_h = h;
+    g_size_enabled = true;
+    return true;
+}
+
 fn parseDaemonArgs() bool {
     var i: usize = 2;
     while (i < g_nargs) : (i += 1) {
         const a = g_args[i];
-        if (std.mem.eql(u8, a, "--no-cull")) {
+        if (std.mem.eql(u8, a, "--all-workspaces")) {
+            g_all_workspaces = true;
+        } else if (std.mem.startsWith(u8, a, "--size=")) {
+            if (!parseWindowSize(a[7..])) return false;
+        } else if (std.mem.eql(u8, a, "--no-cull")) {
             g_cull = false;
         } else if (std.mem.eql(u8, a, "--no-lmb")) {
             g_req_lmb = false;
@@ -934,6 +1054,20 @@ fn runDaemon() u8 {
     if (s2 < 0) {
         log("не удалось подключиться к .socket2.sock (errno {d})", .{-s2});
         return 1;
+    }
+
+    if (g_all_workspaces) {
+        var state = CanvasState{ .all = true };
+        saveCanvasState(&state);
+        enableAllExistingWindows();
+        log("Canvas включён на всех workspace", .{});
+    } else {
+        // Не оставляем глобальный режим активным, если следующий запуск daemon без флага.
+        var state = loadCanvasState();
+        if (state.all) {
+            state = CanvasState{};
+            saveCanvasState(&state);
+        }
     }
 
     var last_scan: i64 = 0;
@@ -1029,6 +1163,7 @@ const USAGE =
     \\
     \\  infinite-canvas daemon [--speed=1.6] [--mods=super+shift] [--margin=50]
     \\                         [--no-cull] [--invert] [--fps=120] [--no-lmb]
+    \\                         [--all-workspaces] [--size=800x600]
     \\  infinite-canvas nav <left|right|up|down>
     \\  infinite-canvas cycle <next|prev>
     \\  infinite-canvas toggle-all
@@ -1183,30 +1318,25 @@ fn cmdCycle(which: []const u8) u8 {
 fn cmdToggleAll() u8 {
     const mon = loadMonitor() orelse return 1;
 
-    // режим холста для этого workspace: включаем/выключаем и запоминаем (для демона)
-    var set: [64]i64 = undefined;
-    var ns = loadCanvasSet(&set);
-    var on = false;
-    var idx: usize = 0;
-    for (set[0..ns], 0..) |v, i| {
-        if (v == mon.ws) {
-            on = true;
-            idx = i;
+    // В global-режиме список — это исключения. В обычном режиме — включённые workspace.
+    var state = loadCanvasState();
+    const was_on = canvasEnabled(&state, mon.ws);
+    if (state.all) {
+        if (was_on) {
+            canvasAdd(&state, mon.ws); // выключить только этот workspace
+        } else {
+            canvasRemove(&state, mon.ws); // вернуть его в глобальный режим
         }
+    } else if (was_on) {
+        canvasRemove(&state, mon.ws);
+    } else {
+        canvasAdd(&state, mon.ws);
     }
-    if (on) {
-        set[idx] = set[ns - 1];
-        ns -= 1;
-    } else if (ns < set.len) {
-        set[ns] = mon.ws;
-        ns += 1;
-    }
-    saveCanvasSet(set[0..ns]);
+    saveCanvasState(&state);
 
     if (!loadWindows(mon.ws, false)) return 1;
     if (g_nwin == 0) return 0;
-    // было включено — теперь выключаем (всё в тайлы); было выключено — всё в floating
-    const action = if (on) "disable" else "enable";
+    const action = if (was_on) "disable" else "enable";
     var b = Buf{ .data = &g_cmd };
     b.raw("/eval for _,a in ipairs({");
     for (g_wins[0..g_nwin]) |*w| {
@@ -1291,4 +1421,32 @@ test "json helpers" {
     try std.testing.expectEqualStrings("0x2", asStr(getKey(o2, "address")).?);
     try std.testing.expect(getKey(o2, "floating") == null);
     try std.testing.expect(it.next() == null);
+}
+
+
+test "canvas local workspace state" {
+    var state = CanvasState{};
+    try std.testing.expect(!canvasEnabled(&state, 2));
+    canvasAdd(&state, 2);
+    try std.testing.expect(canvasEnabled(&state, 2));
+    try std.testing.expect(!canvasEnabled(&state, 3));
+    canvasRemove(&state, 2);
+    try std.testing.expect(!canvasEnabled(&state, 2));
+}
+
+test "canvas global workspace exceptions" {
+    var state = CanvasState{ .all = true };
+    try std.testing.expect(canvasEnabled(&state, 1));
+    canvasAdd(&state, 3);
+    try std.testing.expect(!canvasEnabled(&state, 3));
+    try std.testing.expect(canvasEnabled(&state, 4));
+    canvasRemove(&state, 3);
+    try std.testing.expect(canvasEnabled(&state, 3));
+}
+
+test "window size argument" {
+    try std.testing.expect(parseWindowSize("800x600"));
+    try std.testing.expectEqual(@as(i64, 800), g_size_w);
+    try std.testing.expectEqual(@as(i64, 600), g_size_h);
+    try std.testing.expect(g_size_enabled);
 }
