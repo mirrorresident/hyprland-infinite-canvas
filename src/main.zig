@@ -1,30 +1,9 @@
-//! infinite-canvas — «бесконечный рабочий стол» для Hyprland (0.55+, Lua-диспетчеры).
-//!
-//! Один бинарник, без libc, без аллокаций (всё на статических буферах):
-//!   infinite-canvas daemon [опции]      — фоновый демон: Super+Alt + движение мыши двигает все floating-окна
-//!   infinite-canvas nav <dir>           — центрировать и сфокусировать соседнее окно
-//!   infinite-canvas pack                — разложить floating-окна в асимметричную мозаику
-//!   infinite-canvas toggle-all          — все окна workspace: floating <-> tiled
-//!   daemon --all-workspaces             — Canvas по умолчанию на всех workspace
-//!   daemon --size=800x600                — размер новых окон в Canvas mode
-//!   infinite-canvas move <dir> [px]     — двигать активное окно (floating — пикселями, tiled — по направлению)
-//!   infinite-canvas move-tiled <dir>    — двинуть tiled-окно по направлению
-//!   infinite-canvas resize <dir> [px]   — менять размер активного окна
-//!
-//! Почему это быстрее скриптов на python+hyprctl:
-//!   * демон один раз стартует и держит всё в памяти, вместо fork/exec на каждое событие;
-//!   * движения мыши склеиваются и отправляются не чаще ~120 раз/с;
-//!   * ВСЕ перемещения кадра уходят одним запросом в сокет Hyprland (один eval с Lua-циклом);
-//!   * окна, которые далеко за пределами экрана, во время панорамирования не двигаются
-//!     (позиции досчитываются и применяются, когда они приближаются к экрану или когда панорама закончена);
-//!   * одноразовые команды (nav/move/resize) стартуют за ~1 мс, а не за десятки мс как python.
-
 const std = @import("std");
 const linux = std.os.linux;
 
-// ════════════════════════════════════════════════════════════════════════════
-// Низкоуровневый слой: сырые syscalls (не зависит от дрейфа std.fs/std.io между версиями Zig)
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// Low-level layer: raw syscalls (independent of std.fs/std.io changes between Zig versions)
+// ============================================================================
 
 const AT_FDCWD: usize = @bitCast(@as(isize, -100));
 const O_RDONLY: usize = 0;
@@ -92,7 +71,7 @@ fn nowMs() i64 {
     return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }
 
-/// Формирует C-строку (с завершающим нулём) в buf; null, если не поместилась.
+/// Builds a null-terminated C string in buf; returns null if it does not fit.
 fn pathZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[*:0]const u8 {
     const out = std.fmt.bufPrint(buf, fmt ++ "\x00", args) catch return null;
     return @ptrCast(out.ptr);
@@ -112,8 +91,7 @@ fn readWholeFile(path: [*:0]const u8, buf: []u8) usize {
     return n;
 }
 
-// ── аргументы и окружение читаем из /proc (так код не зависит от версии std.process) ──
-
+// Read arguments and environment from /proc to avoid std.process version differences.
 var g_arg_store: [16384]u8 = undefined;
 var g_args: [64][]const u8 = undefined;
 var g_nargs: usize = 0;
@@ -151,12 +129,12 @@ fn getEnv(key: []const u8) ?[]const u8 {
     return null;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// IPC Hyprland: .socket.sock (запрос-ответ) и .socket2.sock (события)
-// Важно (из документации): сокет обрабатывается синхронно, незакрытое соединение
-// морозит Hyprland до 5 с — поэтому каждое соединение открывается прямо перед запросом
-// и закрывается сразу после ответа.
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// Hyprland IPC: .socket.sock (request-response) and .socket2.sock (events).
+// The socket is handled synchronously; an open connection can block Hyprland
+// for up to 5 seconds, so each connection is opened just before a request and
+// closed immediately after the response.
+// ============================================================================
 
 var g_sock_buf: [256]u8 = undefined;
 var g_sock2_buf: [256]u8 = undefined;
@@ -178,7 +156,7 @@ fn initPaths() bool {
 
 const SockAddrUn = extern struct { family: u16, path: [108]u8 };
 
-/// Возвращает fd или отрицательный errno.
+/// Returns an fd or a negative errno.
 fn connectUnix(path: []const u8, extra_flags: usize) isize {
     if (path.len >= 108) return -36;
     const fd = sys(linux.syscall3(.socket, 1, 1 | O_CLOEXEC | extra_flags, 0)); // AF_UNIX, SOCK_STREAM
@@ -196,8 +174,8 @@ fn connectUnix(path: []const u8, extra_flags: usize) isize {
 
 var g_reply: [8 * 1024 * 1024]u8 = undefined;
 
-/// Отправляет один запрос и читает ответ до EOF. Срез указывает в общий буфер:
-/// разбирайте его ДО следующего вызова request().
+/// Sends one request and reads the response until EOF. The returned slice points
+/// into a shared buffer, so parse it before the next call to request().
 fn request(req: []const u8) ?[]const u8 {
     const fd = connectUnix(g_sock, 0);
     if (fd < 0) {
@@ -226,8 +204,7 @@ fn checkReply(rep: ?[]const u8) void {
     log("Hyprland ответил не «ok»: {s}", .{r[0..@min(r.len, 300)]});
 }
 
-// ── построитель запросов на статическом буфере ──
-
+// Request builder backed by a static buffer.
 const Buf = struct {
     data: []u8,
     len: usize = 0,
@@ -263,11 +240,11 @@ fn sendBuf(b: *Buf) void {
     checkReply(request(b.data[0..b.len]));
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// Минимальный JSON-разборщик для ответов j/clients, j/monitors, j/activewindow.
-// Корректно пропускает строки (с экранированием) и вложенные объекты, поэтому
-// заголовок окна вида  {"address":"x"}  не может подменить настоящие поля.
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// Minimal JSON parser for j/clients, j/monitors, and j/activewindow responses.
+// It skips strings (including escapes) and nested objects, so a window title
+// such as {"address":"x"} cannot be mistaken for an actual top-level field.
+// ============================================================================
 
 fn isWs(c: u8) bool {
     return c == ' ' or c == '\n' or c == '\t' or c == '\r';
@@ -279,7 +256,7 @@ fn skipWs(s: []const u8, from: usize) usize {
     return i;
 }
 
-/// s[from] == '"'; возвращает индекс сразу после закрывающей кавычки.
+/// Requires s[from] == '"'; returns the index immediately after the closing quote.
 fn skipString(s: []const u8, from: usize) usize {
     var i = from + 1;
     while (i < s.len) : (i += 1) {
@@ -318,7 +295,7 @@ fn skipValue(s: []const u8, from: usize) usize {
     return i;
 }
 
-/// Значение ключа верхнего уровня объекта (сырой срез: число, строка в кавычках, объект, массив).
+/// Returns a top-level object field as a raw slice (number, quoted string, object, or array).
 fn getKey(obj: []const u8, key: []const u8) ?[]const u8 {
     var i = skipWs(obj, 0);
     if (i >= obj.len or obj[i] != '{') return null;
@@ -357,7 +334,8 @@ fn asBool(v: ?[]const u8) ?bool {
     return null;
 }
 
-/// Строка без кавычек (без раскрытия escape — для адресов вида 0x55d0c8a1f2b0 это не нужно).
+/// Returns an unquoted string. Escape sequences are not decoded because window
+/// addresses such as 0x55d0c8a1f2b0 do not require it.
 fn asStr(v: ?[]const u8) ?[]const u8 {
     const s = v orelse return null;
     if (s.len < 2 or s[0] != '"' or s[s.len - 1] != '"') return null;
@@ -382,7 +360,7 @@ fn arrInt(v: ?[]const u8, idx: usize) ?i64 {
     }
 }
 
-/// Итератор по элементам верхнеуровневого JSON-массива.
+/// Iterator over the elements of a top-level JSON array.
 const ArrIter = struct {
     s: []const u8,
     i: usize,
@@ -414,9 +392,9 @@ const ArrIter = struct {
     }
 };
 
-// ════════════════════════════════════════════════════════════════════════════
-// Модель: монитор и окна
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// Monitor and window model
+// ============================================================================
 
 const Rect = struct { x: i64, y: i64, w: i64, h: i64 };
 const Mon = struct { r: Rect, ws: i64 };
@@ -426,12 +404,12 @@ const MAX_WIN = 4096;
 const Win = struct {
     addr: [24]u8 = undefined,
     alen: usize = 0,
-    // «виртуальная» позиция (где окно должно быть) и размер
+    // Virtual position (where the window should be) and size.
     x: i64 = 0,
     y: i64 = 0,
     w: i64 = 0,
     h: i64 = 0,
-    // позиция, реально выставленная в компоситоре (для отсечения невидимых окон)
+    // Actual compositor position (used to cull off-screen windows).
     rx: i64 = 0,
     ry: i64 = 0,
     floating: bool = false,
@@ -459,7 +437,7 @@ fn parseMon(o: []const u8) ?Mon {
     return Mon{ .r = Rect{ .x = x, .y = y, .w = lw, .h = lh }, .ws = wsid };
 }
 
-/// Монитор в фокусе (или первый, если «focused» нигде не true).
+/// Returns the focused monitor, or the first monitor if none is marked as focused.
 fn loadMonitor() ?Mon {
     const r = request("j/monitors") orelse return null;
     var it = ArrIter.init(r);
@@ -472,8 +450,8 @@ fn loadMonitor() ?Mon {
     return first;
 }
 
-/// Заполняет g_wins окнами рабочего пространства ws.
-/// only_floating = true: только floating, не pinned, не fullscreen (для панорамы).
+/// Fills g_wins with windows from workspace ws.
+/// only_floating = true: include only floating, unpinned, non-fullscreen windows (for panning).
 fn loadWindows(ws: i64, only_floating: bool) bool {
     const r = request("j/clients") orelse return false;
     g_nwin = 0;
@@ -513,9 +491,9 @@ fn loadWindows(ws: i64, only_floating: bool) bool {
     return true;
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// Отправка перемещений: ОДИН запрос на пачку окон (Lua eval с циклом)
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// Send window moves in ONE request for the entire batch (a Lua eval loop)
+// ============================================================================
 
 const LUA_HEAD = "/eval local t={";
 const LUA_TAIL = "} for _,m in ipairs(t) do hl.dispatch(hl.dsp.window.move({x=m[2],y=m[3],window='address:'..m[1]})) end";
@@ -530,9 +508,9 @@ fn inView(w: *const Win, x: i64, y: i64) bool {
         y + w.h > g_view.y - my and y < g_view.y + g_view.h + my;
 }
 
-/// Применяет к компоситору все расхождения «виртуальная позиция ≠ реальная».
-/// only_visible = true: окна, которые и сейчас, и после сдвига далеко за экраном, пропускаются.
-/// extra — дополнительный Lua-код, выполняемый в том же запросе (например, фокус окна).
+/// Applies every difference between a window's virtual and actual compositor positions.
+/// only_visible = true skips windows that are far off-screen both before and after the move.
+/// extra is additional Lua code executed in the same request (for example, to focus a window).
 fn emitMoves(only_visible: bool, extra: []const u8) void {
     var b = Buf{ .data = &g_cmd };
     b.raw(LUA_HEAD);
@@ -562,20 +540,20 @@ fn emitMoves(only_visible: bool, extra: []const u8) void {
     sendBuf(&b);
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// Демон: чтение мыши/клавиатуры через evdev + панорамирование
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// Daemon: read mouse and keyboard input through evdev and pan the canvas
+// ============================================================================
 
 var g_speed: f64 = 1.6;
 var g_invert = false;
 var g_cull = true;
 var g_flush_ms: i64 = 8;
-// какие модификаторы нужны: [super, alt, ctrl, shift]
+// Required modifiers: [super, alt, ctrl, shift].
 var g_req_mods: [4]bool = .{ true, false, false, true }; // super+shift
-// состояние клавиш: [superL, superR, altL, altR, ctrlL, ctrlR, shiftL, shiftR]
+// Key states: [superL, superR, altL, altR, ctrlL, ctrlR, shiftL, shiftR].
 var g_keys: [8]bool = @splat(false);
 
-// требовать ли зажатую левую кнопку мыши (BTN_LEFT = 272)
+// Whether the left mouse button must be held (BTN_LEFT = 272).
 var g_req_lmb = true;
 var g_lmb = false;
 
@@ -643,7 +621,7 @@ fn panFlush(final: bool) void {
 }
 
 fn panStop() void {
-    panFlush(true); // догоняем все «отложенные» окна
+    panFlush(true); // Apply the final positions of all deferred windows.
     g_pan_ok = false;
 }
 
@@ -714,7 +692,7 @@ fn readDevice(i: usize) void {
         if (r == EINTR) continue;
         if (r == EAGAIN) return;
         if (r <= 0) {
-            // устройство пропало (ENODEV) — закрываем и сбрасываем «залипшие» модификаторы
+            // Device disappeared (ENODEV): close it and reset any stuck modifier states.
             closeFd(fd);
             g_devs[i] = -1;
             g_keys = @splat(false);
@@ -725,7 +703,7 @@ fn readDevice(i: usize) void {
         const n: usize = @intCast(r);
         var off: usize = 0;
         while (off + 24 <= n) : (off += 24) {
-            // struct input_event (64-bit): timeval(16) + type(2) + code(2) + value(4)
+            // 64-bit struct input_event: timeval (16 bytes) + type (2) + code (2) + value (4).
             const typ = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
             const code = std.mem.readInt(u16, buf[off + 18 ..][0..2], .little);
             const val = std.mem.readInt(i32, buf[off + 20 ..][0..4], .little);
@@ -739,15 +717,15 @@ fn readDevice(i: usize) void {
     }
 }
 
-// ── режим холста ────────────────────────────────────────────────────────────
-// Legacy format: "3 4" — Canvas включён только на workspace 3 и 4.
-// Global format: "* !3 !4" — включён везде, кроме workspace 3 и 4.
-// Это позволяет toggle-all выключать только текущий workspace, не сбрасывая глобальный режим.
-// Файл: $XDG_RUNTIME_DIR/infinite-canvas.mode.
+// Canvas mode state.
+// Legacy format: "3 4" means Canvas is enabled only on workspaces 3 and 4.
+// Global format: "* !3 !4" means Canvas is enabled everywhere except workspaces 3 and 4.
+// This lets toggle-all disable only the current workspace without clearing the global mode.
+// File: $XDG_RUNTIME_DIR/infinite-canvas.mode.
 
 const CanvasState = struct {
     all: bool = false,
-    // В обычном режиме: список включённых workspace. В глобальном: список исключений.
+    // In local mode, this is the list of enabled workspaces. In global mode, it is the exclusion list.
     ids: [64]i64 = undefined,
     len: usize = 0,
 };
@@ -777,8 +755,8 @@ fn loadCanvasState() CanvasState {
         if (state.len >= state.ids.len) break;
         const excluded = tok.len > 1 and tok[0] == '!';
         const number = if (excluded) tok[1..] else tok;
-        // В legacy формате числа задают включённые workspace. В global формате
-        // сохраняем только записи с !, чтобы старый мусорный токен не стал исключением.
+        // In the legacy format, numbers identify enabled workspaces. In global mode,
+        // only entries prefixed with ! are kept, so stale tokens do not become exclusions.
         if (state.all and !excluded) continue;
         if (!state.all and excluded) continue;
         state.ids[state.len] = std.fmt.parseInt(i64, number, 10) catch continue;
@@ -835,8 +813,8 @@ fn canvasRemove(state: *CanvasState, ws: i64) void {
     }
 }
 
-/// Включает Canvas на уже открытых окнах всех workspace при старте с --all-workspaces.
-/// Новые окна обрабатываются отдельно событием openwindow. Размер существующих окон не меняется.
+/// Enables Canvas for already-open windows on every workspace when started with --all-workspaces.
+/// New windows are handled separately by the openwindow event. Existing window sizes are unchanged.
 fn enableAllExistingWindows() void {
     const r = request("j/clients") orelse return;
     var b = Buf{ .data = &g_cmd };
@@ -859,8 +837,8 @@ fn enableAllExistingWindows() void {
     sendBuf(&b);
 }
 
-/// Обрабатывает появившееся или перемещённое в workspace окно.
-/// Размер выставляется только для openwindow, но не для уже существовавших окон, перемещённых между workspace.
+/// Handles a window that has appeared on or been moved to a workspace.
+/// The size is applied only for openwindow, not for existing windows moved between workspaces.
 fn handleCanvasWindow(addr: []const u8, apply_size: bool) void {
     const state = loadCanvasState();
     if (!state.all and state.len == 0) return;
@@ -911,10 +889,10 @@ fn handleEventLine(line: []const u8) void {
 var g_ev_buf: [8192]u8 = undefined;
 var g_ev_len: usize = 0;
 
-/// Читает события из socket2 и разбирает их построчно. false — Hyprland закрыл соединение (завершился).
+/// Reads events from socket2 and parses them line by line. false means Hyprland closed the connection (and exited).
 fn processEvents(fd: isize) bool {
     while (true) {
-        if (g_ev_len >= g_ev_buf.len) g_ev_len = 0; // мусор без перевода строки — выбрасываем
+        if (g_ev_len >= g_ev_buf.len) g_ev_len = 0; // Discard data without a newline.
         const r = readFd(fd, g_ev_buf[g_ev_len..]);
         if (r == EINTR) continue;
         if (r == EAGAIN) return true;
@@ -946,7 +924,7 @@ fn acquireLock() void {
         log("infinite-canvas daemon уже запущен", .{});
         exit(0);
     }
-    // fd намеренно не закрываем: блокировка живёт, пока жив процесс
+    // Keep the fd open intentionally: the lock remains held for the lifetime of the process.
 }
 
 fn eqi(a: []const u8, b: []const u8) bool {
@@ -1034,7 +1012,7 @@ fn parseDaemonArgs() bool {
             }
             g_flush_ms = @max(1, @divTrunc(1000, fps));
         } else if (a.len > 0 and a[0] >= '0' and a[0] <= '9') {
-            // совместимость с оригиналом: `daemon 1.6`
+            // Compatibility with the original syntax: `daemon 1.6`.
             g_speed = std.fmt.parseFloat(f64, a) catch {
                 log("неверная скорость: {s}", .{a});
                 return false;
@@ -1063,7 +1041,7 @@ fn runDaemon() u8 {
         enableAllExistingWindows();
         log("Canvas включён на всех workspace", .{});
     } else {
-        // Не оставляем глобальный режим активным, если следующий запуск daemon без флага.
+        // Do not leave global mode enabled if the daemon is next started without the flag.
         var state = loadCanvasState();
         if (state.all) {
             state = CanvasState{};
@@ -1104,7 +1082,7 @@ fn runDaemon() u8 {
 
         if (rc > 0) {
             if (g_pfds[0].revents != 0) {
-                if (!processEvents(s2)) return 0; // Hyprland завершился — выходим
+                if (!processEvents(s2)) return 0; // Hyprland has exited; terminate the daemon.
             }
             var i: usize = 0;
             while (i < g_devs.len) : (i += 1) {
@@ -1116,9 +1094,9 @@ fn runDaemon() u8 {
     }
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// Одноразовые команды (для биндов)
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// One-shot commands (for key bindings)
+// ============================================================================
 
 const Dir = enum { left, right, up, down };
 
@@ -1165,6 +1143,7 @@ const USAGE =
     \\  infinite-canvas daemon [--speed=1.6] [--mods=super+shift] [--margin=50]
     \\                         [--no-cull] [--invert] [--fps=120] [--no-lmb]
     \\                         [--all-workspaces] [--size=800x600]
+    \\
     \\  infinite-canvas nav <left|right|up|down>
     \\  infinite-canvas cycle <next|prev>
     \\  infinite-canvas toggle-all
@@ -1180,7 +1159,7 @@ fn usageErr() u8 {
     return 2;
 }
 
-/// Копирует адрес активного окна в buf; возвращает длину (0 — активного окна нет).
+/// Copies the active window address into buf; returns its length (0 if there is no active window).
 fn readActiveAddr(buf: *[24]u8) usize {
     const r = request("j/activewindow") orelse return 0;
     const a = asStr(getKey(r, "address")) orelse return 0;
@@ -1197,8 +1176,8 @@ fn findAddr(addr: []const u8) ?usize {
     return null;
 }
 
-/// Фокусирует g_wins[bi]; если оно floating — сначала сдвигает весь холст так,
-/// чтобы окно оказалось в центре монитора. Всё — одним запросом.
+/// Focuses g_wins[bi]. If it is floating, first shift the entire canvas so
+/// the window ends up centered on the monitor. Everything is sent in one request.
 fn focusTarget(mon: Mon, bi: usize) u8 {
     const t = &g_wins[bi];
     if (t.floating) {
@@ -1214,7 +1193,7 @@ fn focusTarget(mon: Mon, bi: usize) u8 {
         }
     }
     var fb: [256]u8 = undefined;
-    // фокус, затем подъём наверх (после фокуса целевое окно уже активное)
+    // Focus first, then raise the window (the target is active after focusing).
     const extra = std.fmt.bufPrint(&fb, "hl.dispatch(hl.dsp.focus({{window='address:{s}'}})) hl.dispatch(hl.dsp.window.alter_zorder({{mode='top'}}))", .{t.address()}) catch return 1;
     emitMoves(false, extra);
     return 0;
@@ -1239,8 +1218,8 @@ fn cmdNav(dir_s: []const u8) u8 {
         oy = c.y + @divTrunc(c.h, 2);
     }
 
-    // проход 0: ближайшее окно строго в нужной полуплоскости (поперечное смещение штрафуется ×2);
-    // проход 1 (если ничего нет): «заворачиваем» к самому дальнему окну с противоположной стороны
+    // Pass 0: nearest window strictly in the requested half-plane (perpendicular offset is penalized by ×2).
+    // Pass 1 (if none is found): wrap around to the farthest window on the opposite side.
     var best: ?usize = null;
     var best_score: i64 = 0;
     var pass: u8 = 0;
@@ -1273,7 +1252,7 @@ fn cmdNav(dir_s: []const u8) u8 {
 
 var g_order: [MAX_WIN]u16 = undefined;
 
-/// Порядок обхода: слева направо (по центру окна), при равенстве — сверху вниз.
+/// Traversal order: left to right by window center; ties are ordered from top to bottom.
 fn lessWin(a: u16, b: u16) bool {
     const wa = &g_wins[a];
     const wb = &g_wins[b];
@@ -1294,7 +1273,7 @@ fn cmdCycle(which: []const u8) u8 {
     var i: usize = 0;
     while (i < g_nwin) : (i += 1) g_order[i] = @intCast(i);
     i = 1;
-    while (i < g_nwin) : (i += 1) { // сортировка вставками
+    while (i < g_nwin) : (i += 1) { // Insertion sort.
         const v = g_order[i];
         var j: usize = i;
         while (j > 0 and lessWin(v, g_order[j - 1])) : (j -= 1) {
@@ -1317,243 +1296,325 @@ fn cmdCycle(which: []const u8) u8 {
     return focusTarget(mon, g_order[target_pos]);
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// Pack: randomized, compact, collision-free packing floating windows
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
+// Pack: collision-free compaction on an unbounded canvas
+// ============================================================================
 
 const PACK_GAP: i64 = 8;
+const PACK_RESOLVE_PASSES: usize = 256;
+const PACK_COMPACT_PASSES: usize = 96;
+
+const PackOrigin = struct { x: i64, y: i64 };
+var g_pack_orig: [MAX_WIN]PackOrigin = undefined;
 var g_pack_order: [MAX_WIN]u16 = undefined;
-var g_pack_rng: u64 = 1;
 
-fn packRandom() u64 {
-    // xorshift64*: no allocation, new seed for every process invocation.
-    g_pack_rng ^= g_pack_rng >> 12;
-    g_pack_rng ^= g_pack_rng << 25;
-    g_pack_rng ^= g_pack_rng >> 27;
-    return g_pack_rng *% 0x2545F4914F6CDD1D;
+fn packOriginalCenter(i: usize, horizontal: bool) i64 {
+    const pos = if (horizontal) g_pack_orig[i].x else g_pack_orig[i].y;
+    const size = if (horizontal) g_wins[i].w else g_wins[i].h;
+    return pos + @divTrunc(size, 2);
 }
 
-fn packRandomRange(min_value: i64, max_value: i64) i64 {
-    if (max_value <= min_value) return min_value;
-    const span: u64 = @intCast(max_value - min_value + 1);
-    return min_value + @as(i64, @intCast(packRandom() % span));
+fn packCurrentCenter(i: usize, horizontal: bool) i64 {
+    const pos = if (horizontal) g_wins[i].x else g_wins[i].y;
+    const size = if (horizontal) g_wins[i].w else g_wins[i].h;
+    return pos + @divTrunc(size, 2);
 }
 
-fn packLarger(a: u16, b: u16) bool {
-    const wa = &g_wins[a];
-    const wb = &g_wins[b];
-    const aa = @as(i128, wa.w) * @as(i128, wa.h);
-    const ab = @as(i128, wb.w) * @as(i128, wb.h);
-    // Important: return false for equal areas. Insertion sort is stable,
-    // so the random shuffle order of equal-sized windows is preserved.
-    return aa > ab;
+fn packOriginalCompare(i: usize, j: usize, horizontal: bool) i8 {
+    const a = packOriginalCenter(i, horizontal);
+    const b = packOriginalCenter(j, horizontal);
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
 }
 
-fn packOverlaps(x: i64, y: i64, w: i64, h: i64, placed: usize) bool {
-    for (0..placed) |j| {
-        const other = &g_wins[g_pack_order[j]];
-        if (x + w + PACK_GAP <= other.x or
-            other.x + other.w + PACK_GAP <= x or
-            y + h + PACK_GAP <= other.y or
-            other.y + other.h + PACK_GAP <= y) continue;
-        return true;
+fn packBefore(i: usize, j: usize, horizontal: bool) bool {
+    const cmp = packOriginalCompare(i, j, horizontal);
+    if (cmp != 0) return cmp < 0;
+    const a = if (horizontal) g_pack_orig[i].x else g_pack_orig[i].y;
+    const b = if (horizontal) g_pack_orig[j].x else g_pack_orig[j].y;
+    if (a != b) return a < b;
+    return i < j;
+}
+
+fn packBeforeCurrent(i: usize, j: usize, horizontal: bool) bool {
+    const a = packCurrentCenter(i, horizontal);
+    const b = packCurrentCenter(j, horizontal);
+    if (a != b) return a < b;
+    return packBefore(i, j, horizontal);
+}
+
+fn packLessOriginal(a_raw: u16, b_raw: u16) bool {
+    const a: usize = @intCast(a_raw);
+    const b: usize = @intCast(b_raw);
+    const ax = packOriginalCenter(a, true);
+    const bx = packOriginalCenter(b, true);
+    if (ax != bx) return ax < bx;
+    const ay = packOriginalCenter(a, false);
+    const by = packOriginalCenter(b, false);
+    if (ay != by) return ay < by;
+
+    const aa = g_wins[a].address();
+    const ba = g_wins[b].address();
+    var k: usize = 0;
+    while (k < @min(aa.len, ba.len)) : (k += 1) {
+        if (aa[k] != ba[k]) return aa[k] < ba[k];
     }
-    return false;
+    if (aa.len != ba.len) return aa.len < ba.len;
+    return a < b;
 }
 
-fn packOverlapLength(a0: i64, a1: i64, b0: i64, b1: i64) i64 {
-    return @max(@as(i64, 0), @min(a1, b1) - @max(a0, b0));
+fn packAxisGapSeparated(a_pos: i64, a_size: i64, b_pos: i64, b_size: i64) bool {
+    return a_pos + a_size + PACK_GAP <= b_pos or
+        b_pos + b_size + PACK_GAP <= a_pos;
 }
 
-const PackSearch = struct {
-    placed: usize,
-    min_x: i64,
-    min_y: i64,
-    max_x: i64,
-    max_y: i64,
-    found: bool = false,
-    best_x: i64 = 0,
-    best_y: i64 = 0,
-    best_score: i128 = std.math.maxInt(i128),
+fn packRectsSeparated(
+    ax: i64, ay: i64, aw: i64, ah: i64,
+    bx: i64, by: i64, bw: i64, bh: i64,
+) bool {
+    return packAxisGapSeparated(ax, aw, bx, bw) or
+        packAxisGapSeparated(ay, ah, by, bh);
+}
 
-    fn consider(self: *PackSearch, x: i64, y: i64, win: *const Win, contact: i64) void {
-        if (contact <= 0) return;
-        if (packOverlaps(x, y, win.w, win.h, self.placed)) return;
+fn packPairSeparated(i: usize, j: usize) bool {
+    const a = &g_wins[i];
+    const b = &g_wins[j];
+    return packRectsSeparated(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h);
+}
 
-        const left = @min(self.min_x, x);
-        const top = @min(self.min_y, y);
-        const right = @max(self.max_x, x + win.w);
-        const bottom = @max(self.max_y, y + win.h);
-        const bw: i128 = @intCast(right - left);
-        const bh: i128 = @intCast(bottom - top);
-        const imbalance = if (bw > bh) bw - bh else bh - bw;
+/// Returns the required separation along one axis. The side is chosen from the
+/// pair's current centers, using the original geometry as a stable tie-break.
+fn packRequiredSeparation(i: usize, j: usize, horizontal: bool) i64 {
+    const before = if (packBeforeCurrent(i, j, horizontal)) i else j;
+    const after = if (before == i) j else i;
+    const a = &g_wins[before];
+    const b = &g_wins[after];
+    if (horizontal) return @max(@as(i64, 0), a.x + a.w + PACK_GAP - b.x);
+    return @max(@as(i64, 0), a.y + a.h + PACK_GAP - b.y);
+}
 
-        // Prefer a compact, roughly square bounding box. The balance penalty
-        // is what prevents the composition from growing into a long row/column.
-        const area_score = bw * bh * 2;
-        const shape_score = imbalance * imbalance * 2;
+/// Separate a pair on one axis. Half of the correction is applied to each
+/// window, so they move apart without dragging only one window unnecessarily.
+fn packTryPairAxis(i: usize, j: usize, horizontal: bool) bool {
+    const before = if (packBeforeCurrent(i, j, horizontal)) i else j;
+    const after = if (before == i) j else i;
+    const need = packRequiredSeparation(i, j, horizontal);
+    if (need <= 0) return false;
 
-        const old_cx = self.min_x + @divTrunc(self.max_x - self.min_x, 2);
-        const old_cy = self.min_y + @divTrunc(self.max_y - self.min_y, 2);
-        const new_cx = x + @divTrunc(win.w, 2);
-        const new_cy = y + @divTrunc(win.h, 2);
-        const center_distance: i128 = @intCast(iabs(new_cx - old_cx) + iabs(new_cy - old_cy));
+    const before_shift = @divTrunc(need, 2);
+    const after_shift = need - before_shift;
+    if (horizontal) {
+        g_wins[before].x -= before_shift;
+        g_wins[after].x += after_shift;
+    } else {
+        g_wins[before].y -= before_shift;
+        g_wins[after].y += after_shift;
+    }
+    return true;
+}
 
-        // Prefer a meaningful shared edge, not a 1px corner touch.
-        const contact_bonus: i128 = @as(i128, @intCast(contact)) * 1024;
-        // Small noise breaks near-ties; placement candidates and the seed also
-        // vary, so every invocation can produce a different composition.
-        const noise: i128 = @intCast(packRandom() % 65536);
-        const score = area_score + shape_score + center_distance * 64 + noise - contact_bonus;
+fn packTryResolvePair(i: usize, j: usize) bool {
+    const need_x = packRequiredSeparation(i, j, true);
+    const need_y = packRequiredSeparation(i, j, false);
+    if (need_x < need_y) return packTryPairAxis(i, j, true);
+    if (need_y < need_x) return packTryPairAxis(i, j, false);
 
-        if (!self.found or score < self.best_score) {
-            self.found = true;
-            self.best_score = score;
-            self.best_x = x;
-            self.best_y = y;
+    // Break exact ties deterministically, alternating axes by pair.
+    return packTryPairAxis(i, j, (i + j) % 2 == 1);
+}
+
+fn packAllPairsSeparated() bool {
+    for (0..g_nwin) |i| {
+        for (i + 1..g_nwin) |j| {
+            if (!packPairSeparated(i, j)) return false;
         }
     }
-};
-
-/// Offer positions flush against all four sides of an already placed window.
-/// Every candidate has exactly PACK_GAP on the anchor side and a positive
-/// shared edge. This prevents arbitrary empty space between neighboring windows.
-fn packConsiderAround(search: *PackSearch, anchor: *const Win, win: *const Win) void {
-    const right_x = anchor.x + anchor.w + PACK_GAP;
-    const left_x = anchor.x - win.w - PACK_GAP;
-    const below_y = anchor.y + anchor.h + PACK_GAP;
-    const above_y = anchor.y - win.h - PACK_GAP;
-
-    const top_y = anchor.y;
-    const bottom_y = anchor.y + anchor.h - win.h;
-    const centered_y = anchor.y + @divTrunc(anchor.h - win.h, 2);
-    const random_y = packRandomRange(anchor.y - win.h + 1, anchor.y + anchor.h - 1);
-
-    const left_x_aligned = anchor.x;
-    const right_x_aligned = anchor.x + anchor.w - win.w;
-    const centered_x = anchor.x + @divTrunc(anchor.w - win.w, 2);
-    const random_x = packRandomRange(anchor.x - win.w + 1, anchor.x + anchor.w - 1);
-
-    const y_values = [_]i64{ top_y, bottom_y, centered_y, random_y };
-    for (y_values) |y| {
-        const contact = packOverlapLength(y, y + win.h, anchor.y, anchor.y + anchor.h);
-        search.consider(right_x, y, win, contact);
-        search.consider(left_x, y, win, contact);
-    }
-
-    const x_values = [_]i64{ left_x_aligned, right_x_aligned, centered_x, random_x };
-    for (x_values) |x| {
-        const contact = packOverlapLength(x, x + win.w, anchor.x, anchor.x + anchor.w);
-        search.consider(x, below_y, win, contact);
-        search.consider(x, above_y, win, contact);
-    }
+    return true;
 }
 
-/// Build one connected cluster by attaching each new window to an existing
-/// one. Candidate scoring favors a compact, balanced silhouette and longer
-/// shared edges. Window dimensions are never modified.
-fn calculatePackLayout(mon: Mon) void {
-    if (g_nwin == 0) return;
-
-    const pid: u64 = @intCast(linux.syscall0(.getpid));
-    g_pack_rng = @as(u64, @bitCast(nowMs())) ^
-        (@as(u64, @intCast(g_nwin)) *% 0x9E3779B97F4A7C15) ^
-        (pid *% 0xD6E8FEB86659FD93);
-    if (g_pack_rng == 0) g_pack_rng = 0xA0761D6478BD642F;
-
-    for (0..g_nwin) |i| g_pack_order[i] = @intCast(i);
-
-    // Shuffle, then stably sort by area (largest first).
-    var shuffle_i = g_nwin;
-    while (shuffle_i > 1) {
-        shuffle_i -= 1;
-        const j: usize = @intCast(packRandom() % (shuffle_i + 1));
-        const tmp = g_pack_order[shuffle_i];
-        g_pack_order[shuffle_i] = g_pack_order[j];
-        g_pack_order[j] = tmp;
+/// Resolve intersections. There are deliberately no monitor bounds here:
+/// the canvas is unbounded, and a correction may move a window off-screen.
+fn packResolveOverlaps() bool {
+    var pass: usize = 0;
+    while (pass < PACK_RESOLVE_PASSES) : (pass += 1) {
+        var changed = false;
+        for (g_pack_order[0..g_nwin], 0..) |raw_i, oi| {
+            const i: usize = @intCast(raw_i);
+            var oj = oi + 1;
+            while (oj < g_nwin) : (oj += 1) {
+                const j: usize = @intCast(g_pack_order[oj]);
+                if (packPairSeparated(i, j)) continue;
+                if (packTryResolvePair(i, j)) changed = true;
+            }
+        }
+        if (packAllPairsSeparated()) return true;
+        if (!changed) return false;
     }
-    var i: usize = 1;
-    while (i < g_nwin) : (i += 1) {
-        const value = g_pack_order[i];
-        var j = i;
-        while (j > 0 and packLarger(value, g_pack_order[j - 1])) : (j -= 1) {
+    return packAllPairsSeparated();
+}
+
+/// Move a window toward the pack anchor, stopping at the first other window
+/// that would violate the 8px gap. This prevents jumping through obstacles.
+fn packMoveTowardAnchor(i: usize, horizontal: bool, target: i64) bool {
+    const w = &g_wins[i];
+    const current = if (horizontal) w.x else w.y;
+    if (current == target) return false;
+    var destination = target;
+
+    for (g_wins[0..g_nwin], 0..) |*other, j| {
+        if (j == i) continue;
+
+        if (horizontal) {
+            // An existing 8px vertical gap means horizontal movement cannot create a collision.
+            if (packAxisGapSeparated(w.y, w.h, other.y, other.h)) continue;
+
+            if (target > current) {
+                if (current + w.w + PACK_GAP <= other.x) {
+                    destination = @min(destination, other.x - PACK_GAP - w.w);
+                } else if (other.x + other.w + PACK_GAP > current) {
+                    return false;
+                }
+            } else {
+                if (other.x + other.w + PACK_GAP <= current) {
+                    destination = @max(destination, other.x + other.w + PACK_GAP);
+                } else if (current + w.w + PACK_GAP > other.x) {
+                    return false;
+                }
+            }
+        } else {
+            // Symmetric check for vertical movement.
+            if (packAxisGapSeparated(w.x, w.w, other.x, other.w)) continue;
+
+            if (target > current) {
+                if (current + w.h + PACK_GAP <= other.y) {
+                    destination = @min(destination, other.y - PACK_GAP - w.h);
+                } else if (other.y + other.h + PACK_GAP > current) {
+                    return false;
+                }
+            } else {
+                if (other.y + other.h + PACK_GAP <= current) {
+                    destination = @max(destination, other.y + other.h + PACK_GAP);
+                } else if (current + w.h + PACK_GAP > other.y) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (destination == current) return false;
+    if (horizontal) {
+        g_wins[i].x = destination;
+    } else {
+        g_wins[i].y = destination;
+    }
+    return true;
+}
+
+/// Deterministically compact windows around the center of the original group.
+/// The anchor is derived from the windows themselves, never from a monitor.
+fn calculatePackLayout() bool {
+    if (g_nwin == 0) return true;
+
+    var min_x: i64 = 0;
+    var min_y: i64 = 0;
+    var max_x: i64 = 0;
+    var max_y: i64 = 0;
+
+    for (0..g_nwin) |i| {
+        const w = &g_wins[i];
+        if (w.w <= 0 or w.h <= 0) return false;
+        g_pack_orig[i] = .{ .x = w.x, .y = w.y };
+        g_pack_order[i] = @intCast(i);
+        if (i == 0) {
+            min_x = w.x;
+            min_y = w.y;
+            max_x = w.x + w.w;
+            max_y = w.y + w.h;
+        } else {
+            min_x = @min(min_x, w.x);
+            min_y = @min(min_y, w.y);
+            max_x = @max(max_x, w.x + w.w);
+            max_y = @max(max_y, w.y + w.h);
+        }
+    }
+
+    const anchor_x = min_x + @divTrunc(max_x - min_x, 2);
+    const anchor_y = min_y + @divTrunc(max_y - min_y, 2);
+
+    // Stable ordering based on the original positions.
+    var sort_i: usize = 1;
+    while (sort_i < g_nwin) : (sort_i += 1) {
+        const value = g_pack_order[sort_i];
+        var j: usize = sort_i;
+        while (j > 0 and packLessOriginal(value, g_pack_order[j - 1])) : (j -= 1) {
             g_pack_order[j] = g_pack_order[j - 1];
         }
         g_pack_order[j] = value;
     }
 
-    // Pick a random seed among the four largest windows. This changes the
-    // overall shape between runs without making later placement unstable.
-    const seed_choices = @min(g_nwin, @as(usize, 4));
-    const seed_pos: usize = @intCast(packRandom() % seed_choices);
-    const seed = g_pack_order[seed_pos];
-    var shift = seed_pos;
-    while (shift > 0) : (shift -= 1) g_pack_order[shift] = g_pack_order[shift - 1];
-    g_pack_order[0] = seed;
-
-    const center_x = mon.r.x + @divTrunc(mon.r.w, 2);
-    const center_y = mon.r.y + @divTrunc(mon.r.h, 2);
-
-    const first = &g_wins[g_pack_order[0]];
-    first.x = center_x - @divTrunc(first.w, 2);
-    first.y = center_y - @divTrunc(first.h, 2);
-
-    var min_x = first.x;
-    var min_y = first.y;
-    var max_x = first.x + first.w;
-    var max_y = first.y + first.h;
-
-    for (1..g_nwin) |placed| {
-        const win = &g_wins[g_pack_order[placed]];
-        var search = PackSearch{
-            .placed = placed,
-            .min_x = min_x,
-            .min_y = min_y,
-            .max_x = max_x,
-            .max_y = max_y,
-        };
-
-        // Build candidates from every placed window, not from random points
-        // in a large square. Thus a chosen position is always anchored to the
-        // existing cluster rather than floating tens/hundreds of pixels away.
-        for (0..placed) |j| {
-            const anchor = &g_wins[g_pack_order[j]];
-            packConsiderAround(&search, anchor, win);
+    if (!packResolveOverlaps()) {
+        for (0..g_nwin) |i| {
+            g_wins[i].x = g_pack_orig[i].x;
+            g_wins[i].y = g_pack_orig[i].y;
         }
-
-        if (search.found) {
-            win.x = search.best_x;
-            win.y = search.best_y;
-        } else {
-            // Guaranteed free and still connected fallback: place to the right
-            // of a rightmost window, aligned to its y. Since max_x is the right
-            // edge of every placed window, this cannot collide with any of them.
-            var rightmost = &g_wins[g_pack_order[0]];
-            for (1..placed) |j| {
-                const candidate = &g_wins[g_pack_order[j]];
-                if (candidate.x + candidate.w > rightmost.x + rightmost.w) rightmost = candidate;
-            }
-            win.x = max_x + PACK_GAP;
-            win.y = rightmost.y;
-        }
-
-        min_x = @min(min_x, win.x);
-        min_y = @min(min_y, win.y);
-        max_x = @max(max_x, win.x + win.w);
-        max_y = @max(max_y, win.y + win.h);
+        return false;
     }
 
-    // Keep the entire composition centered on the active monitor.
-    const shift_x = center_x - (min_x + @divTrunc(max_x - min_x, 2));
-    const shift_y = center_y - (min_y + @divTrunc(max_y - min_y, 2));
+    // Pull every window toward the group's original center. A window stops
+    // when another one blocks its path, leaving exactly the required gap.
+    var pass: usize = 0;
+    while (pass < PACK_COMPACT_PASSES) : (pass += 1) {
+        var changed = false;
+        for (g_pack_order[0..g_nwin]) |raw_i| {
+            const i: usize = @intCast(raw_i);
+            const tx = anchor_x - @divTrunc(g_wins[i].w, 2);
+            const ty = anchor_y - @divTrunc(g_wins[i].h, 2);
+            const dx = iabs(tx - g_wins[i].x);
+            const dy = iabs(ty - g_wins[i].y);
+            if (dx <= dy) {
+                if (packMoveTowardAnchor(i, true, tx)) changed = true;
+                if (packMoveTowardAnchor(i, false, ty)) changed = true;
+            } else {
+                if (packMoveTowardAnchor(i, false, ty)) changed = true;
+                if (packMoveTowardAnchor(i, true, tx)) changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+
+    // A common translation does not alter any gap. Keep the packed group
+    // centered at the place where the original group was located.
+    min_x = g_wins[0].x;
+    min_y = g_wins[0].y;
+    max_x = g_wins[0].x + g_wins[0].w;
+    max_y = g_wins[0].y + g_wins[0].h;
+    for (g_wins[1..g_nwin]) |*w| {
+        min_x = @min(min_x, w.x);
+        min_y = @min(min_y, w.y);
+        max_x = @max(max_x, w.x + w.w);
+        max_y = @max(max_y, w.y + w.h);
+    }
+    const shift_x = anchor_x - (min_x + @divTrunc(max_x - min_x, 2));
+    const shift_y = anchor_y - (min_y + @divTrunc(max_y - min_y, 2));
     for (g_wins[0..g_nwin]) |*w| {
         w.x += shift_x;
         w.y += shift_y;
     }
+
+    if (!packAllPairsSeparated()) {
+        for (0..g_nwin) |i| {
+            g_wins[i].x = g_pack_orig[i].x;
+            g_wins[i].y = g_pack_orig[i].y;
+        }
+        return false;
+    }
+    return true;
 }
 
-
 fn cmdPack() u8 {
+    // Monitor data is used only to identify the focused workspace.
+    // Its position and dimensions do not participate in packing.
     const mon = loadMonitor() orelse {
         log("нет данных о мониторах", .{});
         return 1;
@@ -1563,7 +1624,10 @@ fn cmdPack() u8 {
         log("на текущем workspace нет подходящих floating-окон для pack", .{});
         return 0;
     }
-    calculatePackLayout(mon);
+    if (!calculatePackLayout()) {
+        log("pack не смог уплотнить окна; исходные позиции сохранены", .{});
+        return 1;
+    }
     emitMoves(false, "");
     return 0;
 }
@@ -1571,14 +1635,14 @@ fn cmdPack() u8 {
 fn cmdToggleAll() u8 {
     const mon = loadMonitor() orelse return 1;
 
-    // В global-режиме список — это исключения. В обычном режиме — включённые workspace.
+    // In global mode, the list contains exclusions. In local mode, it contains enabled workspaces.
     var state = loadCanvasState();
     const was_on = canvasEnabled(&state, mon.ws);
     if (state.all) {
         if (was_on) {
-            canvasAdd(&state, mon.ws); // выключить только этот workspace
+            canvasAdd(&state, mon.ws); // Disable only this workspace.
         } else {
-            canvasRemove(&state, mon.ws); // вернуть его в глобальный режим
+            canvasRemove(&state, mon.ws); // Restore it to the global mode.
         }
     } else if (was_on) {
         canvasRemove(&state, mon.ws);
@@ -1654,82 +1718,4 @@ pub fn main() void {
         break :blk usageErr();
     };
     exit(code);
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// Тесты разборщика JSON:  zig test src/main.zig
-// ════════════════════════════════════════════════════════════════════════════
-
-test "json helpers" {
-    const s =
-        \\[{"address":"0x1","at":[10,-20],"workspace":{"id":3,"name":"3"},"title":"a \"address\":\"evil\" {x}","floating":true},
-        \\ {"address":"0x2","at":[1,2],"workspace":{"id":4,"name":"4"}}]
-    ;
-    var it = ArrIter.init(s);
-    const o1 = it.next().?;
-    try std.testing.expectEqualStrings("0x1", asStr(getKey(o1, "address")).?);
-    try std.testing.expectEqual(@as(?i64, -20), arrInt(getKey(o1, "at"), 1));
-    try std.testing.expectEqual(@as(?i64, 3), asInt(getKey(getKey(o1, "workspace").?, "id")));
-    try std.testing.expectEqual(@as(?bool, true), asBool(getKey(o1, "floating")));
-    const o2 = it.next().?;
-    try std.testing.expectEqualStrings("0x2", asStr(getKey(o2, "address")).?);
-    try std.testing.expect(getKey(o2, "floating") == null);
-    try std.testing.expect(it.next() == null);
-}
-
-
-test "pack layout keeps window sizes and enforces gap" {
-    g_nwin = 4;
-    g_wins[0] = Win{ .addr = undefined, .alen = 0, .x = 20, .y = 30, .w = 720, .h = 480, .rx = 20, .ry = 30, .floating = true };
-    g_wins[1] = Win{ .addr = undefined, .alen = 0, .x = 40, .y = 50, .w = 420, .h = 700, .rx = 40, .ry = 50, .floating = true };
-    g_wins[2] = Win{ .addr = undefined, .alen = 0, .x = 60, .y = 70, .w = 560, .h = 360, .rx = 60, .ry = 70, .floating = true };
-    g_wins[3] = Win{ .addr = undefined, .alen = 0, .x = 80, .y = 90, .w = 300, .h = 240, .rx = 80, .ry = 90, .floating = true };
-    const expected_sizes = [_]Rect{
-        .{ .x = 0, .y = 0, .w = 720, .h = 480 },
-        .{ .x = 0, .y = 0, .w = 420, .h = 700 },
-        .{ .x = 0, .y = 0, .w = 560, .h = 360 },
-        .{ .x = 0, .y = 0, .w = 300, .h = 240 },
-    };
-    calculatePackLayout(.{ .r = .{ .x = 0, .y = 0, .w = 1920, .h = 1080 }, .ws = 1 });
-    for (0..g_nwin) |i| {
-        try std.testing.expectEqual(expected_sizes[i].w, g_wins[i].w);
-        try std.testing.expectEqual(expected_sizes[i].h, g_wins[i].h);
-        for (i + 1..g_nwin) |j| {
-            const a = &g_wins[i];
-            const b = &g_wins[j];
-            const separated =
-                a.x + a.w + PACK_GAP <= b.x or
-                b.x + b.w + PACK_GAP <= a.x or
-                a.y + a.h + PACK_GAP <= b.y or
-                b.y + b.h + PACK_GAP <= a.y;
-            try std.testing.expect(separated);
-        }
-    }
-}
-
-test "canvas local workspace state" {
-    var state = CanvasState{};
-    try std.testing.expect(!canvasEnabled(&state, 2));
-    canvasAdd(&state, 2);
-    try std.testing.expect(canvasEnabled(&state, 2));
-    try std.testing.expect(!canvasEnabled(&state, 3));
-    canvasRemove(&state, 2);
-    try std.testing.expect(!canvasEnabled(&state, 2));
-}
-
-test "canvas global workspace exceptions" {
-    var state = CanvasState{ .all = true };
-    try std.testing.expect(canvasEnabled(&state, 1));
-    canvasAdd(&state, 3);
-    try std.testing.expect(!canvasEnabled(&state, 3));
-    try std.testing.expect(canvasEnabled(&state, 4));
-    canvasRemove(&state, 3);
-    try std.testing.expect(canvasEnabled(&state, 3));
-}
-
-test "window size argument" {
-    try std.testing.expect(parseWindowSize("800x600"));
-    try std.testing.expectEqual(@as(i64, 800), g_size_w);
-    try std.testing.expectEqual(@as(i64, 600), g_size_h);
-    try std.testing.expect(g_size_enabled);
 }

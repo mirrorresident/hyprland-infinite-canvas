@@ -13,6 +13,9 @@ hl.bind(mainMod .. " + SHIFT + mouse:272", hl.dsp.exec_cmd("true"))
 hl.bind("ALT + Tab",         hl.dsp.exec_cmd(ic .. " cycle next"))
 hl.bind("ALT + SHIFT + Tab", hl.dsp.exec_cmd(ic .. " cycle prev"))
 
+-- Pack
+hl.bind(mainMod .. " + Z", hl.dsp.exec_cmd(ic .. " pack"))
+
 -- Window Navigation
 hl.bind(mainMod .. " + left",  hl.dsp.exec_cmd(ic .. " nav left"))
 hl.bind(mainMod .. " + right", hl.dsp.exec_cmd(ic .. " nav right"))
