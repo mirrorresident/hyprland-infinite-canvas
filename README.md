@@ -10,6 +10,7 @@ An infinite desktop for Hyprland, written in Zig. Floating windows live on a can
 - **Pan the canvas:** hold the configured modifiers (default `Super+Shift`) + left mouse button and move the mouse. All floating windows on the workspace move together.
 - **Window navigation:** `nav <dir>` focuses the nearest window in a direction, `cycle next|prev` walks windows left to right. Both center the canvas on the target and raise it to the top.
 - **Canvas mode:** `toggle-all` makes every eligible window on the current workspace floating. New windows on that workspace open floating too, until Canvas is toggled off.
+- **Window mosaic:** `pack` arranges floating windows on the current workspace into a compact, randomized, collision-free composition. It preserves every window size and keeps an 8 px gap.
 - **Global Canvas mode:** `daemon --all-workspaces` enables Canvas on every workspace, including workspaces created later. `toggle-all` still toggles only the current workspace, independently of all others.
 - **New-window sizing:** `daemon --size=800x600` applies an exact requested size to each new window opened in an enabled Canvas workspace. Existing windows keep their current size.
 - **Keyboard move/resize** for the active window, with key repeat.
@@ -46,9 +47,14 @@ Copy `hyprland-snippet.lua` into `~/.config/hypr/hyprland.lua`. Keep the `local 
 | `nav left\|right\|up\|down` | Focus the nearest window in that direction, centered |
 | `cycle next\|prev` | Focus the next/previous window, left to right then top to bottom |
 | `toggle-all` | Toggle Canvas mode for the current workspace only |
+| `pack` | Pack floating windows into a compact, randomized, collision-free composition with an 8 px gap |
 | `move <dir> [px]` | Floating: move by `px` (default 100). Tiled: move in direction |
 | `move-tiled <dir>` | Move a tiled window in direction |
 | `resize <dir> [px]` | left/right change width, up/down change height |
+
+### Window packing (`pack`)
+
+`pack` rearranges eligible floating windows on the current workspace into a compact, randomized group. It prevents overlaps, keeps an 8 logical-pixel gap, and preserves window sizes. Tiled, pinned, fullscreen, and hidden windows are left untouched. The group is centered on the active monitor; each run can produce a different layout.
 
 ### Daemon options
 

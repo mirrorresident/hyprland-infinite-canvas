@@ -3,6 +3,7 @@
 //! Один бинарник, без libc, без аллокаций (всё на статических буферах):
 //!   infinite-canvas daemon [опции]      — фоновый демон: Super+Alt + движение мыши двигает все floating-окна
 //!   infinite-canvas nav <dir>           — центрировать и сфокусировать соседнее окно
+//!   infinite-canvas pack                — разложить floating-окна в асимметричную мозаику
 //!   infinite-canvas toggle-all          — все окна workspace: floating <-> tiled
 //!   daemon --all-workspaces             — Canvas по умолчанию на всех workspace
 //!   daemon --size=800x600                — размер новых окон в Canvas mode
@@ -1167,6 +1168,7 @@ const USAGE =
     \\  infinite-canvas nav <left|right|up|down>
     \\  infinite-canvas cycle <next|prev>
     \\  infinite-canvas toggle-all
+    \\  infinite-canvas pack
     \\  infinite-canvas move <left|right|up|down> [пикселей=100]
     \\  infinite-canvas move-tiled <left|right|up|down>
     \\  infinite-canvas resize <left|right|up|down> [пикселей=100]
@@ -1315,6 +1317,257 @@ fn cmdCycle(which: []const u8) u8 {
     return focusTarget(mon, g_order[target_pos]);
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// Pack: randomized, compact, collision-free packing floating windows
+// ════════════════════════════════════════════════════════════════════════════
+
+const PACK_GAP: i64 = 8;
+var g_pack_order: [MAX_WIN]u16 = undefined;
+var g_pack_rng: u64 = 1;
+
+fn packRandom() u64 {
+    // xorshift64*: no allocation, new seed for every process invocation.
+    g_pack_rng ^= g_pack_rng >> 12;
+    g_pack_rng ^= g_pack_rng << 25;
+    g_pack_rng ^= g_pack_rng >> 27;
+    return g_pack_rng *% 0x2545F4914F6CDD1D;
+}
+
+fn packRandomRange(min_value: i64, max_value: i64) i64 {
+    if (max_value <= min_value) return min_value;
+    const span: u64 = @intCast(max_value - min_value + 1);
+    return min_value + @as(i64, @intCast(packRandom() % span));
+}
+
+fn packLarger(a: u16, b: u16) bool {
+    const wa = &g_wins[a];
+    const wb = &g_wins[b];
+    const aa = @as(i128, wa.w) * @as(i128, wa.h);
+    const ab = @as(i128, wb.w) * @as(i128, wb.h);
+    // Important: return false for equal areas. Insertion sort is stable,
+    // so the random shuffle order of equal-sized windows is preserved.
+    return aa > ab;
+}
+
+fn packOverlaps(x: i64, y: i64, w: i64, h: i64, placed: usize) bool {
+    for (0..placed) |j| {
+        const other = &g_wins[g_pack_order[j]];
+        if (x + w + PACK_GAP <= other.x or
+            other.x + other.w + PACK_GAP <= x or
+            y + h + PACK_GAP <= other.y or
+            other.y + other.h + PACK_GAP <= y) continue;
+        return true;
+    }
+    return false;
+}
+
+fn packOverlapLength(a0: i64, a1: i64, b0: i64, b1: i64) i64 {
+    return @max(@as(i64, 0), @min(a1, b1) - @max(a0, b0));
+}
+
+const PackSearch = struct {
+    placed: usize,
+    min_x: i64,
+    min_y: i64,
+    max_x: i64,
+    max_y: i64,
+    found: bool = false,
+    best_x: i64 = 0,
+    best_y: i64 = 0,
+    best_score: i128 = std.math.maxInt(i128),
+
+    fn consider(self: *PackSearch, x: i64, y: i64, win: *const Win, contact: i64) void {
+        if (contact <= 0) return;
+        if (packOverlaps(x, y, win.w, win.h, self.placed)) return;
+
+        const left = @min(self.min_x, x);
+        const top = @min(self.min_y, y);
+        const right = @max(self.max_x, x + win.w);
+        const bottom = @max(self.max_y, y + win.h);
+        const bw: i128 = @intCast(right - left);
+        const bh: i128 = @intCast(bottom - top);
+        const imbalance = if (bw > bh) bw - bh else bh - bw;
+
+        // Prefer a compact, roughly square bounding box. The balance penalty
+        // is what prevents the composition from growing into a long row/column.
+        const area_score = bw * bh * 2;
+        const shape_score = imbalance * imbalance * 2;
+
+        const old_cx = self.min_x + @divTrunc(self.max_x - self.min_x, 2);
+        const old_cy = self.min_y + @divTrunc(self.max_y - self.min_y, 2);
+        const new_cx = x + @divTrunc(win.w, 2);
+        const new_cy = y + @divTrunc(win.h, 2);
+        const center_distance: i128 = @intCast(iabs(new_cx - old_cx) + iabs(new_cy - old_cy));
+
+        // Prefer a meaningful shared edge, not a 1px corner touch.
+        const contact_bonus: i128 = @as(i128, @intCast(contact)) * 1024;
+        // Small noise breaks near-ties; placement candidates and the seed also
+        // vary, so every invocation can produce a different composition.
+        const noise: i128 = @intCast(packRandom() % 65536);
+        const score = area_score + shape_score + center_distance * 64 + noise - contact_bonus;
+
+        if (!self.found or score < self.best_score) {
+            self.found = true;
+            self.best_score = score;
+            self.best_x = x;
+            self.best_y = y;
+        }
+    }
+};
+
+/// Offer positions flush against all four sides of an already placed window.
+/// Every candidate has exactly PACK_GAP on the anchor side and a positive
+/// shared edge. This prevents arbitrary empty space between neighboring windows.
+fn packConsiderAround(search: *PackSearch, anchor: *const Win, win: *const Win) void {
+    const right_x = anchor.x + anchor.w + PACK_GAP;
+    const left_x = anchor.x - win.w - PACK_GAP;
+    const below_y = anchor.y + anchor.h + PACK_GAP;
+    const above_y = anchor.y - win.h - PACK_GAP;
+
+    const top_y = anchor.y;
+    const bottom_y = anchor.y + anchor.h - win.h;
+    const centered_y = anchor.y + @divTrunc(anchor.h - win.h, 2);
+    const random_y = packRandomRange(anchor.y - win.h + 1, anchor.y + anchor.h - 1);
+
+    const left_x_aligned = anchor.x;
+    const right_x_aligned = anchor.x + anchor.w - win.w;
+    const centered_x = anchor.x + @divTrunc(anchor.w - win.w, 2);
+    const random_x = packRandomRange(anchor.x - win.w + 1, anchor.x + anchor.w - 1);
+
+    const y_values = [_]i64{ top_y, bottom_y, centered_y, random_y };
+    for (y_values) |y| {
+        const contact = packOverlapLength(y, y + win.h, anchor.y, anchor.y + anchor.h);
+        search.consider(right_x, y, win, contact);
+        search.consider(left_x, y, win, contact);
+    }
+
+    const x_values = [_]i64{ left_x_aligned, right_x_aligned, centered_x, random_x };
+    for (x_values) |x| {
+        const contact = packOverlapLength(x, x + win.w, anchor.x, anchor.x + anchor.w);
+        search.consider(x, below_y, win, contact);
+        search.consider(x, above_y, win, contact);
+    }
+}
+
+/// Build one connected cluster by attaching each new window to an existing
+/// one. Candidate scoring favors a compact, balanced silhouette and longer
+/// shared edges. Window dimensions are never modified.
+fn calculatePackLayout(mon: Mon) void {
+    if (g_nwin == 0) return;
+
+    const pid: u64 = @intCast(linux.syscall0(.getpid));
+    g_pack_rng = @as(u64, @bitCast(nowMs())) ^
+        (@as(u64, @intCast(g_nwin)) *% 0x9E3779B97F4A7C15) ^
+        (pid *% 0xD6E8FEB86659FD93);
+    if (g_pack_rng == 0) g_pack_rng = 0xA0761D6478BD642F;
+
+    for (0..g_nwin) |i| g_pack_order[i] = @intCast(i);
+
+    // Shuffle, then stably sort by area (largest first).
+    var shuffle_i = g_nwin;
+    while (shuffle_i > 1) {
+        shuffle_i -= 1;
+        const j: usize = @intCast(packRandom() % (shuffle_i + 1));
+        const tmp = g_pack_order[shuffle_i];
+        g_pack_order[shuffle_i] = g_pack_order[j];
+        g_pack_order[j] = tmp;
+    }
+    var i: usize = 1;
+    while (i < g_nwin) : (i += 1) {
+        const value = g_pack_order[i];
+        var j = i;
+        while (j > 0 and packLarger(value, g_pack_order[j - 1])) : (j -= 1) {
+            g_pack_order[j] = g_pack_order[j - 1];
+        }
+        g_pack_order[j] = value;
+    }
+
+    // Pick a random seed among the four largest windows. This changes the
+    // overall shape between runs without making later placement unstable.
+    const seed_choices = @min(g_nwin, @as(usize, 4));
+    const seed_pos: usize = @intCast(packRandom() % seed_choices);
+    const seed = g_pack_order[seed_pos];
+    var shift = seed_pos;
+    while (shift > 0) : (shift -= 1) g_pack_order[shift] = g_pack_order[shift - 1];
+    g_pack_order[0] = seed;
+
+    const center_x = mon.r.x + @divTrunc(mon.r.w, 2);
+    const center_y = mon.r.y + @divTrunc(mon.r.h, 2);
+
+    const first = &g_wins[g_pack_order[0]];
+    first.x = center_x - @divTrunc(first.w, 2);
+    first.y = center_y - @divTrunc(first.h, 2);
+
+    var min_x = first.x;
+    var min_y = first.y;
+    var max_x = first.x + first.w;
+    var max_y = first.y + first.h;
+
+    for (1..g_nwin) |placed| {
+        const win = &g_wins[g_pack_order[placed]];
+        var search = PackSearch{
+            .placed = placed,
+            .min_x = min_x,
+            .min_y = min_y,
+            .max_x = max_x,
+            .max_y = max_y,
+        };
+
+        // Build candidates from every placed window, not from random points
+        // in a large square. Thus a chosen position is always anchored to the
+        // existing cluster rather than floating tens/hundreds of pixels away.
+        for (0..placed) |j| {
+            const anchor = &g_wins[g_pack_order[j]];
+            packConsiderAround(&search, anchor, win);
+        }
+
+        if (search.found) {
+            win.x = search.best_x;
+            win.y = search.best_y;
+        } else {
+            // Guaranteed free and still connected fallback: place to the right
+            // of a rightmost window, aligned to its y. Since max_x is the right
+            // edge of every placed window, this cannot collide with any of them.
+            var rightmost = &g_wins[g_pack_order[0]];
+            for (1..placed) |j| {
+                const candidate = &g_wins[g_pack_order[j]];
+                if (candidate.x + candidate.w > rightmost.x + rightmost.w) rightmost = candidate;
+            }
+            win.x = max_x + PACK_GAP;
+            win.y = rightmost.y;
+        }
+
+        min_x = @min(min_x, win.x);
+        min_y = @min(min_y, win.y);
+        max_x = @max(max_x, win.x + win.w);
+        max_y = @max(max_y, win.y + win.h);
+    }
+
+    // Keep the entire composition centered on the active monitor.
+    const shift_x = center_x - (min_x + @divTrunc(max_x - min_x, 2));
+    const shift_y = center_y - (min_y + @divTrunc(max_y - min_y, 2));
+    for (g_wins[0..g_nwin]) |*w| {
+        w.x += shift_x;
+        w.y += shift_y;
+    }
+}
+
+
+fn cmdPack() u8 {
+    const mon = loadMonitor() orelse {
+        log("нет данных о мониторах", .{});
+        return 1;
+    };
+    if (!loadWindows(mon.ws, true)) return 1;
+    if (g_nwin == 0) {
+        log("на текущем workspace нет подходящих floating-окон для pack", .{});
+        return 0;
+    }
+    calculatePackLayout(mon);
+    emitMoves(false, "");
+    return 0;
+}
+
 fn cmdToggleAll() u8 {
     const mon = loadMonitor() orelse return 1;
 
@@ -1391,6 +1644,7 @@ pub fn main() void {
     const code: u8 = blk: {
         if (std.mem.eql(u8, cmd, "daemon")) break :blk runDaemon();
         if (std.mem.eql(u8, cmd, "toggle-all")) break :blk cmdToggleAll();
+        if (std.mem.eql(u8, cmd, "pack")) break :blk cmdPack();
         const dir = argOpt(2) orelse break :blk usageErr();
         if (std.mem.eql(u8, cmd, "nav")) break :blk cmdNav(dir);
         if (std.mem.eql(u8, cmd, "cycle")) break :blk cmdCycle(dir);
@@ -1423,6 +1677,35 @@ test "json helpers" {
     try std.testing.expect(it.next() == null);
 }
 
+
+test "pack layout keeps window sizes and enforces gap" {
+    g_nwin = 4;
+    g_wins[0] = Win{ .addr = undefined, .alen = 0, .x = 20, .y = 30, .w = 720, .h = 480, .rx = 20, .ry = 30, .floating = true };
+    g_wins[1] = Win{ .addr = undefined, .alen = 0, .x = 40, .y = 50, .w = 420, .h = 700, .rx = 40, .ry = 50, .floating = true };
+    g_wins[2] = Win{ .addr = undefined, .alen = 0, .x = 60, .y = 70, .w = 560, .h = 360, .rx = 60, .ry = 70, .floating = true };
+    g_wins[3] = Win{ .addr = undefined, .alen = 0, .x = 80, .y = 90, .w = 300, .h = 240, .rx = 80, .ry = 90, .floating = true };
+    const expected_sizes = [_]Rect{
+        .{ .x = 0, .y = 0, .w = 720, .h = 480 },
+        .{ .x = 0, .y = 0, .w = 420, .h = 700 },
+        .{ .x = 0, .y = 0, .w = 560, .h = 360 },
+        .{ .x = 0, .y = 0, .w = 300, .h = 240 },
+    };
+    calculatePackLayout(.{ .r = .{ .x = 0, .y = 0, .w = 1920, .h = 1080 }, .ws = 1 });
+    for (0..g_nwin) |i| {
+        try std.testing.expectEqual(expected_sizes[i].w, g_wins[i].w);
+        try std.testing.expectEqual(expected_sizes[i].h, g_wins[i].h);
+        for (i + 1..g_nwin) |j| {
+            const a = &g_wins[i];
+            const b = &g_wins[j];
+            const separated =
+                a.x + a.w + PACK_GAP <= b.x or
+                b.x + b.w + PACK_GAP <= a.x or
+                a.y + a.h + PACK_GAP <= b.y or
+                b.y + b.h + PACK_GAP <= a.y;
+            try std.testing.expect(separated);
+        }
+    }
+}
 
 test "canvas local workspace state" {
     var state = CanvasState{};
